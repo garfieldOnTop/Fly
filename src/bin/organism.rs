@@ -6,8 +6,10 @@
 //! later phase.
 
 use std::error::Error;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use desktop_fly::monitoring::{connectivity_summary, group_snapshots, weight_summary};
 use desktop_fly::senses::SensoryScene;
@@ -20,6 +22,9 @@ struct DemoConfig {
     dt_ms: f32,
     seed: u64,
     plasticity: bool,
+    live: Option<bool>,
+    refresh_ms: u64,
+    speed: Option<f64>,
 }
 
 impl Default for DemoConfig {
@@ -30,6 +35,9 @@ impl Default for DemoConfig {
             dt_ms: 0.25,
             seed: 42,
             plasticity: true,
+            live: None,
+            refresh_ms: 50,
+            speed: None,
         }
     }
 }
@@ -58,27 +66,22 @@ fn run() -> Result<(), Box<dyn Error>> {
     let scene = organism.scene;
     let initial_weights = weight_summary(&organism.network);
 
-    println!("Desktop Fly — phase 3 organism");
-    println!("=============================");
-    println!(
-        "{} neurons | {:.2} s | dt {:.3} ms | seed {} | plasticity {}\n",
-        organism.neurons(),
-        config.duration_s,
-        organism.network.dt_ms(),
-        config.seed,
-        if config.plasticity { "on" } else { "off" }
-    );
+    let live = config.live.unwrap_or_else(auto_live);
+    let speed = config.speed.unwrap_or(if live { 1.0 } else { 0.0 });
+    if live {
+        eprintln!(
+            "live view at {speed}x real time; Ctrl+C stops, --no-live for plain output, --speed 0 for maximum speed"
+        );
+    }
+    let mut live_view = LiveView::new(live, config.refresh_ms);
 
-    print_groups(&organism);
-    println!();
-    print_projections(&organism);
-    println!();
-    print_weights(&initial_weights);
-    println!();
-    print_scene(&scene);
-    println!();
+    if !live {
+        print_intro(&organism, &config, &scene, &initial_weights);
+    }
 
     let steps = ((config.duration_s * 1000.0) / f64::from(organism.network.dt_ms())).round() as u64;
+    let dt_s = f64::from(organism.network.dt_ms()) / 1000.0;
+    let throttle_every = ((0.1 / dt_s).round() as u64).max(1);
     let mut rng = Rng::new(config.seed ^ 0xB7E1_5A2C_9D4F_0E63);
     let sample_every = (steps / 10).max(1);
     let path_stride = (steps / 4_000).max(1);
@@ -91,11 +94,19 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut max_speed = 0.0f32;
     let mut total_spikes = 0u64;
 
-    println!("simulation");
-    println!("----------");
+    if live {
+        live_view.draw(&organism, 0, steps, &path, &scene);
+    } else {
+        println!("simulation");
+        println!("----------");
+    }
+
     let wall_start = Instant::now();
+    let mut engine_time = Duration::ZERO;
     for step in 0..steps {
+        let step_start = Instant::now();
         organism.step(&mut rng)?;
+        engine_time += step_start.elapsed();
         total_spikes += organism.network.last_spikes().len() as u64;
         max_speed = max_speed.max(organism.body.speed);
 
@@ -114,35 +125,59 @@ fn run() -> Result<(), Box<dyn Error>> {
             motor_totals[1] += f64::from(rates.left_hz);
             motor_totals[2] += f64::from(rates.right_hz);
             samples += 1;
-            println!(
-                "t={:>5.1}s pos=({:>7.1},{:>7.1}) hd={:>6.2} v={:>5.1} | vis {:.2}/{:.2} od {:.2} touch {:.2} | motor f {:>5.1} l {:>5.1} r {:>5.1} | drive {:>5.1}/{:>+5.1}",
-                step as f64 * f64::from(organism.network.dt_ms()) / 1000.0,
-                organism.body.x,
-                organism.body.y,
-                organism.body.heading,
-                organism.body.speed,
-                frame.vision_left,
-                frame.vision_right,
-                frame.odour,
-                frame.touch,
-                rates.forward_hz,
-                rates.left_hz,
-                rates.right_hz,
-                drive.forward_hz,
-                drive.turn_hz
-            );
+            if !live {
+                println!(
+                    "t={:>5.1}s pos=({:>7.1},{:>7.1}) hd={:>6.2} v={:>5.1} | vis {:.2}/{:.2} od {:.2} touch {:.2} | motor f {:>5.1} l {:>5.1} r {:>5.1} | drive {:>5.1}/{:>+5.1}",
+                    step as f64 * f64::from(organism.network.dt_ms()) / 1000.0,
+                    organism.body.x,
+                    organism.body.y,
+                    organism.body.heading,
+                    organism.body.speed,
+                    frame.vision_left,
+                    frame.vision_right,
+                    frame.odour,
+                    frame.touch,
+                    rates.forward_hz,
+                    rates.left_hz,
+                    rates.right_hz,
+                    drive.forward_hz,
+                    drive.turn_hz
+                );
+            }
+        }
+
+        if live {
+            if live_view.due() {
+                live_view.draw(&organism, step + 1, steps, &path, &scene);
+            }
+            if speed > 0.0 && step % throttle_every == 0 {
+                let target = (step as f64 + 1.0) * dt_s / speed;
+                let behind = target - wall_start.elapsed().as_secs_f64();
+                if behind > 0.001 {
+                    thread::sleep(Duration::from_secs_f64(behind.min(0.5)));
+                }
+            }
         }
     }
     path.push(organism.body.position());
     let elapsed = wall_start.elapsed();
     let final_weights = weight_summary(&organism.network);
 
-    println!();
+    if live {
+        live_view.draw(&organism, steps, steps, &path, &scene);
+        live_view.finish();
+        clear_screen();
+        print_intro(&organism, &config, &scene, &initial_weights);
+    } else {
+        println!();
+    }
+
     print_body(
         &organism,
         max_speed,
         total_spikes,
         elapsed.as_secs_f64(),
+        engine_time.as_secs_f64(),
         config.duration_s,
     );
     println!();
@@ -157,6 +192,33 @@ fn run() -> Result<(), Box<dyn Error>> {
     print_path(&path, &scene);
 
     Ok(())
+}
+
+fn print_intro(
+    organism: &Organism,
+    config: &DemoConfig,
+    scene: &SensoryScene,
+    initial_weights: &desktop_fly::monitoring::WeightSummary,
+) {
+    println!("Desktop Fly — phase 3 organism");
+    println!("=============================");
+    println!(
+        "{} neurons | {:.2} s | dt {:.3} ms | seed {} | plasticity {}\n",
+        organism.neurons(),
+        config.duration_s,
+        organism.network.dt_ms(),
+        config.seed,
+        if config.plasticity { "on" } else { "off" }
+    );
+
+    print_groups(organism);
+    println!();
+    print_projections(organism);
+    println!();
+    print_weights(initial_weights);
+    println!();
+    print_scene(scene);
+    println!();
 }
 
 fn parse_args() -> Result<Option<DemoConfig>, Box<dyn Error>> {
@@ -185,6 +247,24 @@ fn parse_args() -> Result<Option<DemoConfig>, Box<dyn Error>> {
                 config.seed = args.next().ok_or("--seed needs an integer")?.parse()?;
             }
             "--no-plasticity" => config.plasticity = false,
+            "--live" => config.live = Some(true),
+            "--no-live" => config.live = Some(false),
+            "--refresh-ms" => {
+                config.refresh_ms = args
+                    .next()
+                    .ok_or("--refresh-ms needs a value in milliseconds")?
+                    .parse()?;
+                if config.refresh_ms == 0 {
+                    return Err("--refresh-ms must be at least 1".into());
+                }
+            }
+            "--speed" => {
+                let value: f64 = args.next().ok_or("--speed needs a number")?.parse()?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err("--speed must be a finite non-negative number".into());
+                }
+                config.speed = Some(value);
+            }
             other => return Err(format!("unknown argument '{other}' (try --help)").into()),
         }
     }
@@ -203,11 +283,186 @@ fn print_help() {
         "  --dt <MS>            simulation timestep (default 0.25)\n",
         "  --seed <INTEGER>     deterministic RNG seed (default 42)\n",
         "  --no-plasticity      freeze STDP weights\n",
+        "  --live               force the live terminal dashboard\n",
+        "  --no-live            plain scrolling output (default when piped)\n",
+        "  --speed <X>          live speed in simulated seconds per wall second;\n",
+        "                       0 = as fast as possible (default: 1.0 with live)\n",
+        "  --refresh-ms <MS>    live refresh period in wall milliseconds (default 50)\n",
         "  -h, --help           show this help\n",
+        "\n",
+        "The live dashboard needs ANSI cursor control (Windows Terminal, VS Code,\n",
+        "Git Bash). It is enabled automatically only when stdout is a terminal and\n",
+        "the terminal looks ANSI-capable. Use --no-live in a plain console.\n",
         "\n",
         "Sensors are synthetic receptor currents. Movement comes only from\n",
         "filtered motor-neuron activity; no path is scripted."
     ));
+}
+
+fn auto_live() -> bool {
+    if !std::io::stdout().is_terminal() {
+        return false;
+    }
+    if std::env::var("TERM")
+        .map(|term| term == "dumb")
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if cfg!(windows) {
+        let set = |key: &str| std::env::var_os(key).is_some();
+        set("WT_SESSION")
+            || set("ANSICON")
+            || set("TERM")
+            || set("TERM_PROGRAM")
+            || std::env::var("ConEmuANSI")
+                .map(|value| value == "ON")
+                .unwrap_or(false)
+    } else {
+        true
+    }
+}
+
+fn clear_screen() {
+    print!("\x1b[2J\x1b[H");
+    let _ = std::io::stdout().flush();
+}
+
+/// Live terminal dashboard. ANSI cursor control only; no external crates.
+struct LiveView {
+    enabled: bool,
+    refresh: Duration,
+    last_draw: Instant,
+}
+
+impl LiveView {
+    fn new(enabled: bool, refresh_ms: u64) -> Self {
+        if enabled {
+            print!("\x1b[?25l");
+            let _ = std::io::stdout().flush();
+        }
+        Self {
+            enabled,
+            refresh: Duration::from_millis(refresh_ms.max(1)),
+            last_draw: Instant::now(),
+        }
+    }
+
+    fn due(&self) -> bool {
+        self.enabled && self.last_draw.elapsed() >= self.refresh
+    }
+
+    fn draw(
+        &mut self,
+        organism: &Organism,
+        step: u64,
+        total: u64,
+        path: &[[f64; 2]],
+        scene: &SensoryScene,
+    ) {
+        if !self.enabled {
+            return;
+        }
+
+        let dt_s = f64::from(organism.network.dt_ms()) / 1000.0;
+        let time_s = step as f64 * dt_s;
+        let total_s = total as f64 * dt_s;
+        let body = &organism.body;
+        let frame = organism.last_frame;
+        let rates = organism.last_rates;
+        let drive = organism.last_drive;
+        let spike_rate = if time_s > 0.0 {
+            organism.network.total_spikes() as f64 / time_s
+        } else {
+            0.0
+        };
+
+        let mut out = String::from("\x1b[H");
+        push_live_line(
+            &mut out,
+            &format!(
+                "Desktop Fly live | {} neurons | seed {} | plasticity {}",
+                organism.neurons(),
+                organism.config.seed,
+                if organism.config.plasticity {
+                    "on"
+                } else {
+                    "off"
+                }
+            ),
+        );
+        push_live_line(
+            &mut out,
+            &format!(
+                "t {:>6.2} / {:<6.2} s | pos ({:>8.1},{:>8.1}) | hd {:>+6.2} | speed {:>5.1}",
+                time_s, total_s, body.x, body.y, body.heading, body.speed
+            ),
+        );
+        push_live_line(
+            &mut out,
+            &format!(
+                "vision L {:.2} R {:.2} | odour {:.2} | touch {:.2}",
+                frame.vision_left, frame.vision_right, frame.odour, frame.touch
+            ),
+        );
+        push_live_line(
+            &mut out,
+            &format!(
+                "motors fwd {:>5.1} | left {:>5.1} | right {:>5.1} Hz | drive {:>5.1}/{:>+5.1}",
+                rates.forward_hz, rates.left_hz, rates.right_hz, drive.forward_hz, drive.turn_hz
+            ),
+        );
+        push_live_line(
+            &mut out,
+            &format!(
+                "path {:.1} | net {:.1} | {:.0} spikes/s",
+                body.distance_travelled,
+                body.x.hypot(body.y),
+                spike_rate
+            ),
+        );
+
+        if let Some(view) = render_path(path, scene, 58, 9, false) {
+            push_live_line(
+                &mut out,
+                &format!(
+                    "path x {:.0}..{:.0}  (S start, E now; L/O when in view)",
+                    view.min_x, view.max_x
+                ),
+            );
+            for row in &view.rows {
+                push_live_line(&mut out, &format!("   |{row}|"));
+            }
+        } else {
+            push_live_line(&mut out, "path (no points yet)");
+        }
+
+        print!("{out}");
+        let _ = std::io::stdout().flush();
+        self.last_draw = Instant::now();
+    }
+
+    fn finish(&mut self) {
+        if self.enabled {
+            print!("\x1b[?25h");
+            let _ = std::io::stdout().flush();
+            self.enabled = false;
+        }
+    }
+}
+
+impl Drop for LiveView {
+    fn drop(&mut self) {
+        if self.enabled {
+            print!("\x1b[?25h");
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+
+fn push_live_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push_str("\x1b[K\n");
 }
 
 fn print_groups(organism: &Organism) {
@@ -272,10 +527,12 @@ fn print_body(
     max_speed: f32,
     total_spikes: u64,
     wall_s: f64,
+    engine_s: f64,
     duration_s: f64,
 ) {
     let body = &organism.body;
     let steps = organism.network.step_count();
+    let engine_s = engine_s.max(1e-9);
     println!("body");
     println!("----");
     println!(
@@ -290,10 +547,11 @@ fn print_body(
         total_spikes as f64 / duration_s
     );
     println!(
-        "wall {:.3} s | {:.0} steps/s | {:.1}x real time | heap estimate {:.2} MiB",
+        "wall {:.3} s | engine {:.3} s | {:.0} steps/s | {:.1}x real time | heap estimate {:.2} MiB",
         wall_s,
-        steps as f64 / wall_s,
-        duration_s / wall_s,
+        engine_s,
+        steps as f64 / engine_s,
+        duration_s / engine_s,
         organism.network.memory_bytes_estimate() as f64 / (1024.0 * 1024.0)
     );
 }
@@ -384,12 +642,26 @@ fn print_note(
     println!("• Ground walking and turning are implemented; flying, feeding, and rest are TODO.");
 }
 
-fn print_path(points: &[[f64; 2]], scene: &SensoryScene) {
+struct PathView {
+    rows: Vec<String>,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+fn render_path(
+    points: &[[f64; 2]],
+    scene: &SensoryScene,
+    width: usize,
+    height: usize,
+    include_scene_in_bounds: bool,
+) -> Option<PathView> {
     if points.is_empty() {
-        return;
+        return None;
     }
-    let width = 72usize;
-    let height = 22usize;
+    let width = width.max(2);
+    let height = height.max(2);
     let mut min_x = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
     let mut max_x = points
         .iter()
@@ -400,14 +672,18 @@ fn print_path(points: &[[f64; 2]], scene: &SensoryScene) {
         .iter()
         .map(|p| p[1])
         .fold(f64::NEG_INFINITY, f64::max);
-    for point in [scene.light, scene.odour] {
-        min_x = min_x.min(point[0]);
-        max_x = max_x.max(point[0]);
-        min_y = min_y.min(point[1]);
-        max_y = max_y.max(point[1]);
+
+    if include_scene_in_bounds {
+        for point in [scene.light, scene.odour] {
+            min_x = min_x.min(point[0]);
+            max_x = max_x.max(point[0]);
+            min_y = min_y.min(point[1]);
+            max_y = max_y.max(point[1]);
+        }
+        min_x = min_x.min(scene.touch_x);
+        max_x = max_x.max(scene.touch_x);
     }
-    min_x = min_x.min(scene.touch_x);
-    max_x = max_x.max(scene.touch_x);
+
     let span_x = (max_x - min_x).max(1.0);
     let span_y = (max_y - min_y).max(1.0);
     let pad_x = span_x * 0.08;
@@ -418,32 +694,91 @@ fn print_path(points: &[[f64; 2]], scene: &SensoryScene) {
     max_y += pad_y;
 
     let mut grid = vec![vec![' '; width]; height];
-    let mut put = |point: [f64; 2], symbol: char| {
+    let to_cell = |point: [f64; 2]| -> (usize, usize) {
         let x = ((point[0] - min_x) / (max_x - min_x) * (width - 1) as f64)
             .round()
             .clamp(0.0, (width - 1) as f64) as usize;
         let y = ((max_y - point[1]) / (max_y - min_y) * (height - 1) as f64)
             .round()
             .clamp(0.0, (height - 1) as f64) as usize;
-        grid[y][x] = symbol;
+        (x, y)
     };
 
     for point in points {
-        put(*point, '*');
+        let (x, y) = to_cell(*point);
+        grid[y][x] = '*';
     }
-    put(points[0], 'S');
-    put(*points.last().unwrap(), 'E');
-    put(scene.light, 'L');
-    put(scene.odour, 'O');
-    drop(put);
-    for (row, cells) in grid.iter().enumerate() {
-        let y = max_y - (row as f64 / (height - 1) as f64) * (max_y - min_y);
-        let line: String = cells.iter().collect();
-        println!("{y:>8.1} |{line}|");
+    let (start_x, start_y) = to_cell(points[0]);
+    grid[start_y][start_x] = 'S';
+    let (end_x, end_y) = to_cell(*points.last().expect("checked non-empty"));
+    grid[end_y][end_x] = 'E';
+    for (point, symbol) in [(scene.light, 'L'), (scene.odour, 'O')] {
+        if point[0] >= min_x && point[0] <= max_x && point[1] >= min_y && point[1] <= max_y {
+            let (x, y) = to_cell(point);
+            grid[y][x] = symbol;
+        }
+    }
+
+    let rows = grid
+        .into_iter()
+        .map(|cells| cells.into_iter().collect())
+        .collect();
+    Some(PathView {
+        rows,
+        min_x,
+        max_x,
+        min_y,
+        max_y,
+    })
+}
+
+fn print_path(points: &[[f64; 2]], scene: &SensoryScene) {
+    let Some(view) = render_path(points, scene, 72, 22, true) else {
+        return;
+    };
+    let height = view.rows.len();
+    let width = view.rows.first().map_or(0, |row| row.chars().count());
+    for (row, cells) in view.rows.iter().enumerate() {
+        let y = view.max_y - (row as f64 / (height - 1) as f64) * (view.max_y - view.min_y);
+        println!("{y:>8.1} |{cells}|");
     }
     println!("         +{}+", "-".repeat(width));
     println!(
         "          x {:.0}..{:.0} | S start, E end, L light, O odour, * path",
-        min_x, max_x
+        view.min_x, view.max_x
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_view_has_the_requested_shape_and_marks_endpoints() {
+        let scene = SensoryScene {
+            light: [-1_000.0, -1_000.0],
+            odour: [-900.0, -800.0],
+            touch_x: -500.0,
+            ..SensoryScene::default()
+        };
+        let points = [[0.0, 0.0], [250.0, 250.0], [500.0, 500.0]];
+        let view = render_path(&points, &scene, 40, 12, false).unwrap();
+        assert_eq!(view.rows.len(), 12);
+        assert!(view.rows.iter().all(|row| row.chars().count() == 40));
+        let text = view.rows.join("\n");
+        assert!(text.contains('S'));
+        assert!(text.contains('E'));
+        assert!(text.contains('*'));
+    }
+
+    #[test]
+    fn scene_bounds_can_be_included_or_ignored() {
+        let scene = SensoryScene::default();
+        let points = [[0.0, 0.0], [10.0, 10.0]];
+        let focused = render_path(&points, &scene, 30, 10, false).unwrap();
+        let full = render_path(&points, &scene, 30, 10, true).unwrap();
+        assert!(full.min_x <= scene.odour[0]);
+        assert!(full.max_x >= scene.touch_x);
+        assert!(focused.max_x < full.max_x);
+    }
 }

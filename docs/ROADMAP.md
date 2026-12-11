@@ -83,6 +83,9 @@ Deliverables:
       through the network.
 - [x] Closed-loop `fly-organism` demo with body trace, group activity, sensor and
       motor means, connectivity, and an ASCII path plot.
+- [x] Live terminal dashboard with real-time throttle, showing pose, sensors,
+      motor rates, spike rate, and a growing path map; `--no-live` keeps plain
+      output for pipes and plain consoles.
 - [x] Tests for body physics, sensor encoding, motor filtering and decoding,
       organism construction, determinism, motor-driven motion, and closed-loop
       light steering.
@@ -91,7 +94,7 @@ Deliverables:
 
 Acceptance evidence:
 
-- `cargo test` passes (66 tests: 53 unit + 13 integration).
+- `cargo test` passes (68 tests: 53 unit + 2 binary + 13 integration).
 - `cargo clippy --all-targets -- -D warnings` is clean.
 - The fly moves only because motor neurons are active.
 - Changing the scene (left vs right light) changes the turn direction through

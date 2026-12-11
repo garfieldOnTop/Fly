@@ -48,7 +48,8 @@ See [Scientific honesty](#scientific-honesty).
   turn commands. Vision is wired laterally so a light on one side biases a turn
   toward it through the network.
 - **Closed-loop demo** (`fly-organism`) that walks the fly around the scene from
-  sensor input alone, with ASCII path plots and per-group statistics.
+  sensor input alone, with a live terminal dashboard (path, sensors, motor rates)
+  and a final ASCII path plot with per-group statistics.
 - **Group-level inspection** — per-group firing rates, active-neuron counts,
   mean voltage, outgoing weight, a group-to-group connectivity matrix, weight
   distributions, and binned activity traces.
@@ -57,10 +58,10 @@ See [Scientific honesty](#scientific-honesty).
 - **Multi-seed stability sweep** (`brain-stability`) with explicit pass/fail
   criteria for silence, hyperactivity, inactivity, and weight collapse.
 - **10,000-neuron / 500,000-synapse benchmark** with timing and memory report.
-- **66 automated tests** covering LIF integration, firing/reset/refractory,
+- **68 automated tests** covering LIF integration, firing/reset/refractory,
   synaptic sign, delay timing, current decay, STDP order and bounds, CSR wiring,
   RNG determinism, validation errors, circuit scaling, body integration, sensor
-  encoding, motor decoding, and closed-loop steering.
+  encoding, motor decoding, closed-loop steering, and live path rendering.
 - **Zero external crate dependencies** in phases 1–3. Dependencies will be
   added only when a phase needs them.
 - **No `unsafe` code** (`#![forbid(unsafe_code)]`).
@@ -140,6 +141,24 @@ into the spiking network, filtered motor spikes drive forward/turn commands, and
 the 2D body integrates them. It prints body state, group activity, sensor and
 motor means, connectivity, and an ASCII path plot. Use `--no-plasticity` to
 confirm the walk does not depend on learning.
+
+In an ANSI-capable terminal (Windows Terminal, VS Code, Git Bash) it opens a
+live dashboard and throttles to real time so you can watch the fly move:
+
+```text
+cargo run --release --bin fly-organism -- --duration 60
+cargo run --release --bin fly-organism -- --duration 60 --speed 4
+cargo run --release --bin fly-organism -- --duration 20 --no-live
+cargo run --release --bin fly-organism -- --duration 20 --live --speed 0
+```
+
+- `--speed 1` is real time (the default with live view); `--speed 4` runs four
+  simulated seconds per wall second; `--speed 0` removes the throttle.
+- `--no-live` gives plain scrolling output and is the automatic fallback when
+  stdout is piped or the terminal does not look ANSI-capable.
+- `--refresh-ms` changes the dashboard refresh period.
+- The final report separates wall time from engine time, so a throttled live run
+  still shows the network's real steps/s and real-time factor.
 
 ### Stability sweep
 

@@ -309,7 +309,7 @@ Groups and synapses are validated at construction, not at simulation time.
 
 ## 11. Testing strategy
 
-`cargo test` runs 66 tests:
+`cargo test` runs 68 tests:
 
 **Unit tests (53)** cover:
 
@@ -326,6 +326,9 @@ Groups and synapses are validated at construction, not at simulation time.
 - organism group coverage, determinism, receptor routing, motor-driven motion,
   and closed-loop light steering,
 - group snapshots, connectivity matrix, weight summary, and activity traces.
+
+**Binary tests (2)** cover the live path renderer: grid shape, start/end
+markers, and optional scene bounds.
 
 **Integration tests (13)** use only the public API and specify behaviour:
 

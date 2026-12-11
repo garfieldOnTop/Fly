@@ -282,3 +282,7 @@ profile the whole application once the overlay exists.
   loop works, not evidence of navigation, learning, or insect cognition.
 - Organism wall time includes sensor sampling, motor filtering, and body
   integration, so it is not directly comparable to the raw network benchmark.
+- A live dashboard run throttles to real time by default, so its wall clock says
+  nothing about throughput. The demo's final report prints engine time
+  separately, measured only around `organism.step`, and derives steps/s and the
+  real-time factor from that.
