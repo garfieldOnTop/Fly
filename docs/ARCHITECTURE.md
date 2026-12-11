@@ -1,17 +1,18 @@
-# Architecture — Phase 1 neural substrate
+# Architecture — Phase 2 neural engine
 
 This document explains what is implemented, why it is built this way, and where
 the model stops being biological. It is the engineering companion to the code.
 
 ## 1. Scope
 
-Phase 1 provides a headless spiking neural network:
+Phases 1–2 provide a headless spiking neural network and a reusable circuit:
 
 - leaky integrate-and-fire (LIF) neurons,
 - delayed excitatory and inhibitory synapses,
 - sparse structure-of-arrays (SoA) storage,
 - pair-based STDP with soft bounds,
-- deterministic simulation and inspection tooling.
+- a three-group circuit that scales from 100 to 10,000 neurons,
+- deterministic simulation, group-level inspection, and stability tooling.
 
 It does **not** contain a fly body, a world, senses, metabolism, a renderer, a
 Windows overlay, persistence, or a dashboard. Those arrive in later phases. The
@@ -20,9 +21,12 @@ neural engine is a standalone library (`src/lib.rs`) and has no platform code.
 ## 2. Layering
 
 ```text
-binaries (main.rs, brain_bench.rs)
+binaries (main.rs, brain_bench.rs, stability.rs)
             │
             ▼
+circuit (groups, wiring, drive)     monitoring (read-only snapshots)
+            │                                  ▲
+            ▼                                  │
 brain::network  ── simulation loop, CSR, delays, STDP integration
    │       │
    │       ├── brain::neuron     parameters, kinds
@@ -34,7 +38,8 @@ rng (deterministic xorshift64*)
 ```
 
 The dependency direction is one-way. `network` knows about neurons, synapses,
-plasticity, and learning; none of them know about rendering or Windows.
+plasticity, and learning; `circuit` drives the network; `monitoring` only reads
+it. None of them know about rendering or Windows.
 
 ## 3. Units and conventions
 
@@ -296,16 +301,18 @@ Groups and synapses are validated at construction, not at simulation time.
 
 ## 11. Testing strategy
 
-`cargo test` runs 34 tests:
+`cargo test` runs 45 tests:
 
-**Unit tests (21)** cover:
+**Unit tests (32)** cover:
 
 - neuron parameter validation and rheobase,
 - exact single-pulse PSP peak (including equal time constants),
 - synapse sign and validation,
 - STDP parameter validation, trace decay, soft-bound behaviour, weight limits,
 - learning counters,
-- RNG determinism, ranges, and extremes.
+- RNG determinism, ranges, and extremes,
+- circuit group proportions, in-degree scaling, determinism, and consistency,
+- group snapshots, connectivity matrix, weight summary, and activity traces.
 
 **Integration tests (13)** use only the public API and specify behaviour:
 
@@ -327,14 +334,15 @@ they are intentionally behavioural rather than implementation-coupled.
 
 ## 12. Performance decisions
 
-Current decisions (phase 1):
+Current decisions (phases 1–2):
 
 - **SoA + packed synapses + CSR.** Cache-friendly, no per-neuron allocation.
 - **Pre-allocated delay ring and spike buffer.** No step-time allocation.
 - **Single-threaded.** The rules say benchmark before parallelising. On the
   reference Ryzen 5 3400G, 10k neurons / 500k synapses with STDP run at about
-  9.8k steps/s (0.10 ms/step) — well above the real-time requirement at
-  `dt = 0.25 ms`. Rayon would add complexity without a demonstrated need yet.
+  16k steps/s (0.062 ms/step), and the 10k phase-2 circuit runs at about 9k
+  steps/s. Both are above the real-time requirement at `dt = 0.25 ms`. Rayon
+  would add complexity without a demonstrated need yet.
 - **No GPU.** Rendering is not implemented; the neural engine is compute-light
   at this scale.
 - **`f32` state, `f64` time.** Voltages and weights do not need `f64`; absolute
@@ -432,6 +440,114 @@ They are not measurements from *Drosophila*.
   visual or chemical world.
 - The 100-neuron circuit is a demonstration of the substrate, not a model of a
   fly brain.
+- No homeostatic scaling is implemented; long-run drift is measured, not solved.
 
 These limitations are intentional at this stage. They should be addressed only
 when the relevant phase needs them, with tests and benchmarks.
+
+## 17. Phase 2 circuit, drive, and monitoring
+
+### 17.1 Three-group circuit
+
+`circuit::build_circuit` builds the same code path at every scale. Group sizes
+keep fixed proportions:
+
+| Group | Share | Transmitter | Role |
+| --- | --- | --- | --- |
+| sensory | 12% | excitatory | receives external drive |
+| local | 63% | excitatory | recurrent processing |
+| inhibitory | 25% | inhibitory | feedback inhibition |
+
+At 100 neurons that is 12/63/25, matching the phase-1 demo. At 1,000 it is
+120/630/250; at 10,000 it is 1,200/6,300/2,500.
+
+Seven projections are wired probabilistically:
+
+```text
+sensory -> local
+sensory -> inhibitory
+local   -> local
+local   -> sensory (feedback)
+local   -> inhibitory
+inhibitory -> local
+inhibitory -> inhibitory
+```
+
+Weights, jitter, and delay ranges are the phase-1 values. Connection
+probabilities are multiplied by `min(1, 100 / N)` so the expected in-degree
+stays close to the 100-neuron reference instead of growing with `N`. This is an
+engineering choice for comparable dynamics across scales, not a biological
+claim. It also keeps the 10,000-neuron circuit at about 212k synapses rather
+than a dense 10k network.
+
+### 17.2 Drive, not behaviour
+
+`Circuit::drive` adds three kinds of input immediately before `Network::step`:
+
+- tonic currents on sensory, local, and inhibitory groups;
+- Poisson receptor pulses on sensory neurons (40 Hz baseline, 100 Hz during the
+  stimulus window), added with `add_input_pulse`;
+- a low-rate ambient pulse stream to random local neurons.
+
+The stimulus is a current window, not a motor command. The network decides
+whether and when to spike. No weights, voltages, or spike counts are overridden
+by the demo.
+
+### 17.3 Read-only monitoring
+
+`monitoring` derives everything from the network without mutation:
+
+- `group_snapshots` — spikes, mean rate, active neurons, mean voltage, and mean
+  outgoing weight per group;
+- `connectivity_summary` — group-to-group synapse counts and E/I totals;
+- `weight_summary` — min/max/mean weight, split by transmitter type;
+- `ActivityTrace` — per-group spike counts in fixed time bins.
+
+The terminal demo and the stability binary both use these functions. A future
+dashboard can consume the same data without changing the simulation.
+
+### 17.4 Scaling assumptions
+
+- Timestep, neuron parameters, weight ranges, delays, and STDP parameters are
+  held constant across sizes.
+- Group proportions are held constant.
+- Expected in-degree is held roughly constant by scaling probabilities.
+- Background drive draws scale with the local population so the per-neuron
+  event rate does not grow with `N`.
+- Random wiring uses a per-circuit seed, so a seed reproduces the exact circuit.
+
+These assumptions make cross-scale comparisons possible. They are not a claim
+that biological brains preserve in-degree.
+
+## 18. Phase 2 validation and the homeostasis decision
+
+The stability binary runs fresh circuits for each seed and checks:
+
+| Check | Criterion |
+| --- | --- |
+| Mean rate | 0.10–40 Hz |
+| Last-quarter rate | 0.10–40 Hz |
+| Any group rate | ≤ 80 Hz |
+| Active fraction | ≥ 10% |
+| Mean weight drift | within ±50% of initial |
+
+The last-quarter check catches a circuit that averaged a healthy rate but went
+silent or hyperactive near the end of the run.
+
+Measured results are in [BENCHMARKS.md](BENCHMARKS.md). In summary:
+
+- 1,000 neurons: 10/10 seeds pass at 60 s; 5/5 pass at 300 s.
+- 10,000 neurons: 3/3 pass at 60 s and 3/3 at 180 s.
+- Plasticity-off control: 3/3 pass with zero weight drift.
+- Mean firing rate stays around 10–12 Hz overall, sensory around 32 Hz, local
+  around 8 Hz, inhibitory around 6–9 Hz; the last-quarter rate stays in the same
+  range, so the circuit does not die late in a run.
+- Mean weight drift is about +2.4% after 60 s and +5.5% after 300 s at 1,000
+  neurons; about +4.5% after 180 s at 10,000 neurons.
+
+**Decision:** homeostatic scaling is *not* required for phase 2. The circuit is
+active, bounded, and stable over the tested scales and durations without it.
+The drift is slow but not proven to stop, so the decision is deliberately
+provisional: phase 4/8 should re-measure over hours and add a homeostatic
+mechanism if drift approaches a bound or activity loses its stimulus response.
+Soft STDP bounds and E/I balance are enough at present.

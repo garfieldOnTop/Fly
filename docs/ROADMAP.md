@@ -27,38 +27,45 @@ Acceptance evidence:
 - 10k/500k benchmark completes and reports timing/memory.
 - No desktop, body, or behavioural code is present yet.
 
-## Phase 2 — Neural engine (next)
+## Phase 2 — Neural engine (complete)
 
-Some phase-2 capabilities already exist because phase 1 needed them. Remaining
-work should not be declared complete without a dedicated validation run.
+Deliverables:
 
-Already available:
+- [x] Reusable three-group circuit (`sensory`, local excitatory, feedback
+      inhibitory) shared by the demo, tests, and stability sweep.
+- [x] Group proportions preserved at 100 / 1,000 / 10,000 neurons; connection
+      probabilities scaled by `100 / N` so expected in-degree stays comparable.
+- [x] Dedicated multi-scale demo, not only a benchmark target.
+- [x] Group-level inspection: per-group rates, active neurons, mean voltage,
+      mean outgoing weight, E/I counts, connectivity matrix, weight summary, and
+      binned activity traces.
+- [x] Multi-seed stability sweep (10 seeds × 60 s at 1,000 neurons).
+- [x] 10,000-neuron multi-minute validation (3 seeds × 180 s).
+- [x] Plasticity-off control run.
+- [x] Homeostatic scaling decision based on measurements: not required yet;
+      re-measure over hours in phase 4/8.
+- [x] Tuning assumptions and results documented in
+      [ARCHITECTURE.md](ARCHITECTURE.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-- neuron groups with per-group parameters and transmitter types,
-- excitatory and inhibitory connections,
-- STDP and learning counters,
-- 10k/500k benchmark,
-- CSR inspection APIs.
+Acceptance evidence:
 
-Remaining:
-
-- [ ] Dedicated 1,000-neuron behavioural demo (not only a benchmark target).
-- [ ] Group-level inspection: per-group rates over time, E/I balance, weight
-      distributions, and a compact connectivity summary.
-- [ ] Multi-seed stability sweep (at least 10 seeds, 60 s simulated each).
-- [ ] Confirm the 10k network remains stable for several simulated minutes with
-      different seeds and drive levels.
-- [ ] Decide whether homeostatic scaling is needed before phase 3, based on
-      measurements rather than guesswork.
-- [ ] Document tuning assumptions and any parameter changes.
-
-Acceptance criteria:
-
-- 1,000 neurons run deterministically and remain active without seizures or
-  silence.
-- The same code path scales to 10,000 neurons without special cases.
+- `cargo test` passes (45 tests).
+- `cargo clippy --all-targets` is clean.
+- 1,000 neurons: 10/10 seeds stable at 60 s; 5/5 stable at 300 s.
+- 10,000 neurons: 3/3 seeds stable at 60 s and 3/3 at 180 s.
+- Plasticity-off control: 3/3 stable with zero weight drift.
+- Same code path scales from 100 to 10,000 neurons without special cases.
 - No scripted behaviour; only network dynamics and inputs.
 - Performance measured before any Rayon work.
+
+Known phase-2 limitations:
+
+- The stimulus response of local recurrent activity is weaker at 1,000–10,000
+  neurons than at 100 (about 1.2× versus 1.7×), because tonic recurrent drive
+  dominates. This is documented, not hidden; it is tuning input for phase 3.
+- Mean weight drift is small but grows with time. Homeostasis remains a
+  measured follow-up, not a solved problem.
+- No body, senses, reward, or behaviour exists yet.
 
 ## Phase 3 — Organism
 

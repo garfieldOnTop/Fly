@@ -1,4 +1,4 @@
-# Benchmarks — Phase 1
+# Benchmarks — Phases 1–2
 
 These are engineering measurements of the neural engine, not biological claims
 and not a guarantee for other machines. Re-run them on the machine that matters.
@@ -24,6 +24,9 @@ used; the benchmark is CPU-only.
 ```text
 cargo run --release --bin brain-bench -- --steps 5000
 cargo run --release --bin brain-bench -- --steps 5000 --no-plasticity
+cargo run --release --bin brain-stability -- --neurons 1000 --seeds 10 --duration 60
+cargo run --release --bin brain-stability -- --neurons 10000 --seeds 3 --duration 180
+cargo run --release --bin brain-stability -- --neurons 1000 --seeds 3 --duration 60 --no-plasticity
 ```
 
 The benchmark:
@@ -36,6 +39,10 @@ The benchmark:
 
 It reports wall time, time per step, neuron-updates per second, simulated time,
 mean firing rate, memory estimate, and STDP counters.
+
+The stability sweep builds the phase-2 three-group circuit, applies tonic and
+Poisson drive, stimulates for 2 s every 10 s, and checks silence,
+hyperactivity, active fraction, and weight drift.
 
 ## Results — default 10,000 neurons / 500,000 synapses
 
@@ -74,7 +81,7 @@ STDP nearly doubles the per-step cost at this firing rate (36k spikes →
 about 2.7M weight updates). That is expected: every spike walks both its
 outgoing and incoming CSR ranges. It is still comfortably real-time.
 
-## Results — 100-neuron demo
+## Results — phase-1 100-neuron demo
 
 ```text
 cargo run --release -- --duration 2
@@ -94,7 +101,7 @@ cargo run --release -- --duration 2
 The input-response ratio compares the 0.5–1.5 s high-drive window with the rest
 of the run. It is a property of the driven circuit, not a scripted behaviour.
 
-## Long-run stability check
+## Long-run stability check (phase 1 reference)
 
 A 300 s simulation (`--duration 300`) with STDP on:
 
@@ -108,6 +115,69 @@ A 300 s simulation (`--duration 300`) with STDP on:
 The soft bounds and E/I balance keep the circuit active without weight collapse
 or saturation. This is a stability check, not proof of long-term biological
 validity. Thousands of seconds and multiple seeds still need testing in phase 8.
+
+## Results — phase-2 three-group circuit
+
+These runs use the reusable circuit, not the random benchmark network. The
+100-neuron circuit is 12 sensory / 63 local / 25 inhibitory; the 1,000-neuron
+circuit is 120 / 630 / 250; the 10,000-neuron circuit is 1,200 / 6,300 / 2,500.
+Connection probabilities scale with `100 / N`, so expected in-degree stays near
+the 100-neuron reference.
+
+### Demo runs
+
+```text
+cargo run --release --bin desktop-fly -- --neurons 100  --duration 10 --no-raster
+cargo run --release --bin desktop-fly -- --neurons 1000 --duration 10 --no-raster
+cargo run --release --bin desktop-fly -- --neurons 10000 --duration 1 --no-raster
+```
+
+| Metric | 100 neurons | 1,000 neurons | 10,000 neurons |
+| --- | --- | --- | --- |
+| Synapses | 2,045 | 21,120 | 211,994 |
+| Avg outgoing / neuron | 20.45 | 21.12 | 21.20 |
+| Duration | 10 s | 10 s | 1 s |
+| Steps/s | 1,203,583 | 118,180 | 8,692 |
+| Real-time factor | 300.9× | 29.5× | 2.2× |
+| Heap estimate | 0.08 MiB | 0.97 MiB | 8.67 MiB |
+| Mean rate | 8.52 Hz | 9.57 Hz | 12.14 Hz |
+| Sensory rate | 26.97 Hz | 27.94 Hz | 41.27 Hz |
+| Local rate | 6.22 Hz | 8.12 Hz | 8.12 Hz |
+| Inhibitory rate | 5.44 Hz | 4.42 Hz | 8.27 Hz |
+| Mean weight drift | +0.4% | +0.5% | — |
+
+The 10,000-neuron demo is only 1 s long, so its “active” count (84%) includes
+neurons that have not yet had time to spike and its sensory rate reflects the
+first 0.5 s stimulus window. The 60 s and 180 s stability runs below are the
+meaningful long-horizon measurements.
+
+### Multi-seed stability sweep
+
+`brain-stability` starts a fresh circuit for each seed and applies a 2 s
+high-drive window every 10 s. Criteria: mean rate 0.1–40 Hz, every group
+≤ 80 Hz, ≥ 10% active neurons, mean weight within ±50% of initial.
+
+| Run | Seeds × duration | Stable | Mean rate | Last quarter | Sensory | Local | Inhibitory | Active | Weight drift | Steps/s | Wall |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1k baseline | 10 × 60 s | 10/10 | 10.26–10.77 Hz | 10.01–10.53 | 31.5–32.1 | 7.7–8.3 | 6.4–6.8 | 98.0–99.0% | +2.2..+2.4% | 109k–131k | 20.1 s |
+| 1k long | 5 × 300 s | 5/5 | 10.95–11.58 Hz | 11.24–11.93 | 32.2–32.8 | 7.7–8.4 | 8.8–9.5 | 98.5–99.3% | +5.2..+5.5% | 109k–120k | 52.1 s |
+| 10k short | 3 × 60 s | 3/3 | 10.65–10.79 Hz | 10.42–10.55 | 31.8–32.0 | 8.3–8.4 | 6.5–6.6 | 97.9–98.0% | +2.4% | 8.0k–11.2k | 81.8 s |
+| 10k long | 3 × 180 s | 3/3 | 11.11–11.26 Hz | 11.33–11.48 | 32.2–32.4 | 8.3–8.4 | 8.1–8.3 | 98.2–98.4% | +4.5..+4.6% | 8.1k–8.4k | 263.3 s |
+| 1k control | 3 × 60 s | 3/3 | 10.16–10.25 Hz | 9.64–9.72 | 31.4–31.5 | 8.1 | 5.2–5.6 | 99.1–99.5% | 0.0% | 192k | 3.8 s |
+
+Rates are per-neuron Hz; group columns show the min–max across seeds. The
+control is the same circuit with STDP disabled.
+
+### Homeostasis decision
+
+Homeostatic scaling is **not implemented and not required for phase 2**. The
+soft STDP bounds and E/I balance keep the circuit active and bounded across
+100–10,000 neurons and up to 300 simulated seconds, without a rescaling pass.
+Mean weight drift is small but grows with time (+2.4% at 60 s, +5.5% at 300 s),
+so the decision is provisional: hours-long runs in phase 4/8 must re-measure it
+and add homeostasis if drift approaches the 50% bound or the stimulus response
+disappears. This is a measured decision, not a claim that homeostasis is
+unnecessary in biology.
 
 ## Interpretation against the phase-1 targets
 

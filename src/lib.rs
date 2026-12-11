@@ -32,6 +32,8 @@
 #![warn(missing_debug_implementations)]
 
 pub mod brain;
+pub mod circuit;
+pub mod monitoring;
 pub mod rng;
 
 pub use brain::learning::{LearningConfig, LearningStats};
@@ -39,4 +41,11 @@ pub use brain::network::{GroupId, Network, NetworkError, RandomProjection, StepR
 pub use brain::neuron::{NeuronKind, NeuronParams};
 pub use brain::plasticity::StdpParams;
 pub use brain::synapse::{Synapse, SynapseKind};
+pub use circuit::{
+    build_circuit, Circuit, CircuitConfig, CircuitGroups, DriveConfig, ProjectionReport,
+};
+pub use monitoring::{
+    connectivity_summary, group_snapshots, weight_summary, ActivityTrace, ConnectivitySummary,
+    GroupSnapshot, WeightSummary,
+};
 pub use rng::Rng;

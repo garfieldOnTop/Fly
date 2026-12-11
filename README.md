@@ -3,9 +3,10 @@
 One autonomous, biologically inspired digital fruit fly that will live on the
 Windows desktop.
 
-> **Status: Phase 1 complete — neural substrate.**
-> The repository currently contains a working spiking neural network, a
-> 100-neuron demo, STDP learning, tests, and benchmarks.
+> **Status: Phase 2 complete — neural engine.**
+> The repository contains a working spiking neural network with a reusable
+> 100 / 1,000 / 10,000-neuron circuit, group-level inspection, pair-based STDP,
+> a multi-seed stability sweep, tests, and benchmarks.
 > There is **no fly body, environment, or desktop overlay yet**. Those are
 > later phases and are marked as TODO below.
 
@@ -30,15 +31,23 @@ See [Scientific honesty](#scientific-honesty).
 - **Pair-based STDP** with exponential traces, soft weight bounds, and
   potentiation/depression counters.
 - **Deterministic simulation** from a seed, with a small built-in RNG.
-- **100-neuron demo** (12 sensory, 63 local excitatory, 25 inhibitory) with an
-  ASCII spike raster, group firing rates, input-response table, and an activity
-  sparkline.
+- **Reusable three-group circuit** (`sensory`, local excitatory, feedback
+  inhibitory) built by the library, not hard-coded in the demo. It runs at 100,
+  1,000, or 10,000 neurons with fixed group proportions and an expected
+  in-degree kept comparable across scales.
+- **Group-level inspection** — per-group firing rates, active-neuron counts,
+  mean voltage, outgoing weight, a group-to-group connectivity matrix, weight
+  distributions, and binned activity traces.
+- **100 / 1,000 / 10,000-neuron demo** with an ASCII spike raster, input-response
+  table, and per-group activity sparklines.
+- **Multi-seed stability sweep** (`brain-stability`) with explicit pass/fail
+  criteria for silence, hyperactivity, inactivity, and weight collapse.
 - **10,000-neuron / 500,000-synapse benchmark** with timing and memory report.
-- **34 automated tests** covering LIF integration, firing/reset/refractory,
+- **45 automated tests** covering LIF integration, firing/reset/refractory,
   synaptic sign, delay timing, current decay, STDP order and bounds, CSR wiring,
-  RNG determinism, and validation errors.
-- **Zero external crate dependencies** in phase 1. Dependencies will be added
-  only when a phase needs them.
+  RNG determinism, validation errors, circuit scaling, and monitoring helpers.
+- **Zero external crate dependencies** in phases 1 and 2. Dependencies will be
+  added only when a phase needs them.
 - **No `unsafe` code** (`#![forbid(unsafe_code)]`).
 
 ## Explicitly not implemented yet
@@ -83,17 +92,35 @@ cargo run --release
 
 The demo prints wiring, simulation statistics, group firing rates, a terminal
 spike raster, and an activity sparkline. It is deterministic for a given seed.
+Use `--neurons` to run the same code path at 100, 1,000, or 10,000 neurons.
 
 Useful options:
 
 ```text
 cargo run --release -- --duration 10 --seed 7
+cargo run --release -- --neurons 1000 --duration 10 --no-raster
+cargo run --release -- --neurons 10000 --duration 2 --no-raster
 cargo run --release -- --duration 2 --no-plasticity
 cargo run --release -- --help
 ```
 
 `--no-plasticity` freezes STDP and is useful for comparing behaviour with and
-without learning.
+without learning. `--no-raster` skips the per-neuron raster when inspecting
+large circuits.
+
+### Stability sweep
+
+```text
+cargo run --release --bin brain-stability -- --neurons 1000 --seeds 10 --duration 60
+cargo run --release --bin brain-stability -- --neurons 10000 --seeds 3 --duration 180
+cargo run --release --bin brain-stability -- --neurons 1000 --seeds 3 --duration 60 --no-plasticity
+```
+
+The sweep runs each seed from a fresh circuit and fails if any run is silent,
+hyperactive, mostly inactive, or drifts in mean weight by more than 50%. Silent
+and hyperactive are checked over the whole run and over the last quarter, so a
+circuit cannot pass by being active only at the start. See
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured results.
 
 ### Test
 
@@ -147,8 +174,10 @@ decisions, and limitations.
 
 ```text
 src/
-  main.rs                 100-neuron inspectable demo
+  main.rs                 multi-scale circuit demo and inspection
   lib.rs                  public crate surface
+  circuit.rs              reusable three-group circuit, drive, group scaling
+  monitoring.rs           snapshots, connectivity, weights, activity traces
   rng.rs                  deterministic xorshift64* RNG
   brain/
     neuron.rs             LIF parameters and neuron kinds
@@ -158,6 +187,7 @@ src/
     network.rs            SoA simulation, CSR, delays, STDP integration
   bin/
     brain_bench.rs        10k-neuron / 500k-synapse benchmark
+    stability.rs          multi-seed stability sweep
 tests/
   neural_network.rs       public-API behavioural specification
 docs/
@@ -173,13 +203,19 @@ release build, single thread):
 
 | Configuration | Result |
 | --- | --- |
-| 100 neurons, 2,045 synapses | ~1.07M steps/s, ~269× real time |
-| 10,000 neurons, 500,000 synapses | ~0.062 ms/step, ~16.2k steps/s, ~4.1× real time |
-| Heap estimate at 10k/500k | ~12.9 MiB |
+| 100 neurons, 2,045 synapses | ~1.20M steps/s, ~300× real time |
+| 1,000 neurons, 21,120 synapses | ~110k–130k steps/s, ~30× real time |
+| 10,000 neurons, 211,994 synapses (phase 2 circuit) | ~8k–9k steps/s, ~2× real time |
+| 10,000 neurons, 500,000 synapses (dense phase 1 benchmark) | ~0.062 ms/step, ~16.2k steps/s, ~4.1× real time |
+
+The 10,000-neuron circuit row is a sparsely wired circuit with the same
+expected in-degree as the 100-neuron reference, not the 500k-synapse stress
+benchmark. Both are useful: one answers “does the circuit scale?”, the other
+answers “how fast is the engine at the upper synapse target?”. Details and
+caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 These are engineering measurements, not biological claims. The 1 GB RAM budget
-is far from exhausted. GPU acceleration is not used or needed yet. Details and
-caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+is far from exhausted. GPU acceleration is not used or needed yet.
 
 ## Scientific honesty
 
@@ -191,20 +227,25 @@ caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
   same magnitude rule as excitatory synapses, which is a documented
   simplification; biological inhibitory plasticity differs.
 - Synaptic delays are whole simulation steps.
-- The 100-neuron demo's sensory drive is an **input to the network**, not a
-  scripted behaviour. There is no scripted walking, food seeking, or "AI".
+- The circuit's sensory drive is an **input to the network**, not a scripted
+  behaviour. There is no scripted walking, food seeking, or "AI".
 - No LLM is involved anywhere.
-- The 10,000-neuron network is the phase-1 engineering target, not a claim of
+- Group proportions and connection probabilities are scaled with network size
+  so the expected in-degree stays comparable. This is an engineering choice for
+  comparable dynamics, not a biological claim.
+- No homeostatic scaling is implemented. Measured mean-weight drift stays low
+  over the tested runs (about +5.5% after 300 simulated seconds), but hours-long
+  drift has not been ruled out. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+- The 10,000-neuron circuit is the phase-2 engineering target, not a claim of
   biological equivalence to a real fly brain.
 
 ## Roadmap
 
 - [x] **Phase 1 — Foundation:** Rust project, simulation loop, LIF neurons,
   synapses, basic network, 100-neuron demo, tests, inspection, docs.
-- [ ] **Phase 2 — Neural engine:** groups, E/I balance, STDP, and a 10k/500k
-  benchmark are already exercised. Remaining: a dedicated 1,000-neuron
-  behavioural validation, group-level inspection, and tuning before organism
-  work begins.
+- [x] **Phase 2 — Neural engine:** reusable 100/1k/10k circuit, group
+  proportions and in-degree scaling, group-level inspection, multi-seed
+  stability sweep, 10k multi-minute validation, tuning notes, docs.
 - [ ] **Phase 3 — Organism:** body model, 2D movement, motor readout, senses.
 - [ ] **Phase 4 — Survival:** hunger, energy, feeding, rest/sleep, metabolism.
 - [ ] **Phase 5 — Learning:** reward modulation, spatial and food memory,
@@ -216,8 +257,8 @@ caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - [ ] **Phase 8 — Optimization:** profiling, long-run stability, memory and
   rendering optimisation.
 
-Phase 2's benchmark target is already exercised by the phase-1 benchmark; its
-remaining work is the task-level validation described in
+Phase 2 is complete. Its acceptance evidence, tuning assumptions, and the
+homeostasis decision are recorded in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Documentation

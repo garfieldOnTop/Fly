@@ -6,6 +6,7 @@ rust-version = "1.80"
 description = "A biologically inspired digital fruit fly with a spiking neural network brain"
 repository = "https://github.com/garfieldOnTop/Fly"
 readme = "README.md"
+default-run = "desktop-fly"
 
 [lib]
 name = "desktop_fly"
@@ -18,6 +19,10 @@ path = "src/main.rs"
 [[bin]]
 name = "brain-bench"
 path = "src/bin/brain_bench.rs"
+
+[[bin]]
+name = "brain-stability"
+path = "src/bin/stability.rs"
 
 [dependencies]
 
