@@ -1,0 +1,27 @@
+[package]
+name = "desktop-fly"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "A biologically inspired digital fruit fly with a spiking neural network brain"
+repository = "https://github.com/garfieldOnTop/Fly"
+readme = "README.md"
+
+[lib]
+name = "desktop_fly"
+path = "src/lib.rs"
+
+[[bin]]
+name = "desktop-fly"
+path = "src/main.rs"
+
+[[bin]]
+name = "brain-bench"
+path = "src/bin/brain_bench.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
