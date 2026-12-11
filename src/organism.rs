@@ -1,0 +1,1013 @@
+//! Phase 3 organism: receptors, spiking brain, motor readout, and body.
+//!
+//! The organism owns a nine-group spiking network, a small sensor model, a
+//! filtered motor readout, and a [`Body`]. Each simulation step is a closed
+//! loop:
+//!
+//! ```text
+//! scene -> receptor currents -> sensory neurons -> local/inhibitory/motor
+//!       -> motor spikes -> filtered rates -> motor drive -> body motion
+//! ```
+//!
+//! There is no scripted movement and no direct sensor-to-motor mapping. Sensors
+//! inject current; the network decides what spikes; the body integrates only
+//! the decoded motor rates.
+
+use std::ops::Range;
+
+use crate::body::{Body, BodyConfig, MotorDrive, MotorRates};
+use crate::brain::{GroupId, Network, NetworkError, NeuronKind, NeuronParams, RandomProjection};
+use crate::circuit::ProjectionReport;
+use crate::rng::Rng;
+use crate::senses::{
+    receptor_currents, sample_scene, ReceptorCurrents, SenseConfig, SensorFrame, SensoryScene,
+};
+
+/// Parameters for filtering motor spikes and decoding a drive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotorConfig {
+    /// Time constant of the spike-rate filter, in ms.
+    pub filter_tau_ms: f32,
+    /// Forward-motor rate below which the body receives no thrust, in Hz.
+    pub forward_threshold_hz: f32,
+    /// Left/right rate below which a turn channel is ignored, in Hz.
+    pub turn_threshold_hz: f32,
+}
+
+impl Default for MotorConfig {
+    fn default() -> Self {
+        Self {
+            filter_tau_ms: 100.0,
+            forward_threshold_hz: 1.0,
+            turn_threshold_hz: 0.5,
+        }
+    }
+}
+
+impl MotorConfig {
+    /// Check that filter and threshold values are usable.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.filter_tau_ms.is_finite() || self.filter_tau_ms <= 0.0 {
+            return Err("filter_tau_ms must be finite and positive");
+        }
+        for (name, value) in [
+            ("forward_threshold_hz", self.forward_threshold_hz),
+            ("turn_threshold_hz", self.turn_threshold_hz),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(match name {
+                    "forward_threshold_hz" => {
+                        "forward_threshold_hz must be finite and non-negative"
+                    }
+                    _ => "turn_threshold_hz must be finite and non-negative",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fixed external drive used to keep the organism's network active.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrganismDriveConfig {
+    /// Tonic current on local excitatory neurons, in mV.
+    pub local_tonic_mv: f32,
+    /// Tonic current on inhibitory neurons, in mV.
+    pub inhibitory_tonic_mv: f32,
+    /// Tonic current on motor neurons, in mV.
+    pub motor_tonic_mv: f32,
+    /// Amplitude of ambient pulses delivered to local neurons, in mV.
+    pub background_kick_mv: f32,
+    /// Poisson event rate used to generate ambient pulses, in Hz per draw.
+    pub background_hz: f32,
+}
+
+impl Default for OrganismDriveConfig {
+    fn default() -> Self {
+        Self {
+            // Slightly above rheobase (15 mV) so the local population keeps a
+            // low, self-sustaining background rate; inhibition then shapes it.
+            local_tonic_mv: 16.0,
+            inhibitory_tonic_mv: 2.0,
+            // Below rheobase, so motor cells fire mainly when the local
+            // population drives them.
+            motor_tonic_mv: 3.0,
+            background_kick_mv: 60.0,
+            background_hz: 40.0,
+        }
+    }
+}
+
+impl OrganismDriveConfig {
+    /// Check that currents are finite and rates are non-negative.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        for (name, value) in [
+            ("local_tonic_mv", self.local_tonic_mv),
+            ("inhibitory_tonic_mv", self.inhibitory_tonic_mv),
+            ("motor_tonic_mv", self.motor_tonic_mv),
+            ("background_kick_mv", self.background_kick_mv),
+            ("background_hz", self.background_hz),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(match name {
+                    "local_tonic_mv" => "local_tonic_mv must be finite and non-negative",
+                    "inhibitory_tonic_mv" => "inhibitory_tonic_mv must be finite and non-negative",
+                    "motor_tonic_mv" => "motor_tonic_mv must be finite and non-negative",
+                    "background_kick_mv" => "background_kick_mv must be finite and non-negative",
+                    _ => "background_hz must be finite and non-negative",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Configuration for [`build_organism`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrganismConfig {
+    /// Total neuron count, including receptors, interneurons, and motor cells.
+    pub neurons: usize,
+    /// Simulation timestep in ms.
+    pub dt_ms: f32,
+    /// Deterministic wiring and ambient-noise seed.
+    pub seed: u64,
+    /// Whether STDP starts enabled.
+    pub plasticity: bool,
+    /// Body physics.
+    pub body: BodyConfig,
+    /// Receptor encoding.
+    pub senses: SenseConfig,
+    /// Motor filtering and decoding.
+    pub motor: MotorConfig,
+    /// Internal drive.
+    pub drive: OrganismDriveConfig,
+    /// Placeholder sensory scene.
+    pub scene: SensoryScene,
+}
+
+impl OrganismConfig {
+    /// A standard organism configuration.
+    pub fn new(neurons: usize) -> Self {
+        Self {
+            neurons,
+            dt_ms: 0.25,
+            seed: 42,
+            plasticity: true,
+            body: BodyConfig::default(),
+            senses: SenseConfig::default(),
+            motor: MotorConfig::default(),
+            drive: OrganismDriveConfig::default(),
+            scene: SensoryScene::default(),
+        }
+    }
+
+    /// Validate the configuration before building.
+    pub fn validate(&self) -> Result<(), NetworkError> {
+        if self.neurons < 20 {
+            return Err(NetworkError::InvalidProjection(
+                "an organism needs at least 20 neurons",
+            ));
+        }
+        self.body
+            .validate()
+            .map_err(NetworkError::InvalidProjection)?;
+        self.senses
+            .validate()
+            .map_err(NetworkError::InvalidProjection)?;
+        self.motor
+            .validate()
+            .map_err(NetworkError::InvalidProjection)?;
+        self.drive
+            .validate()
+            .map_err(NetworkError::InvalidProjection)?;
+        Ok(())
+    }
+}
+
+/// Receptor group ids and their neuron ranges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceptorGroups {
+    /// Left visual receptor pool.
+    pub vision_left: GroupId,
+    /// Right visual receptor pool.
+    pub vision_right: GroupId,
+    /// Odour receptor pool.
+    pub odour: GroupId,
+    /// Touch receptor pool.
+    pub touch: GroupId,
+    /// Left visual neuron range.
+    pub vision_left_range: Range<usize>,
+    /// Right visual neuron range.
+    pub vision_right_range: Range<usize>,
+    /// Odour neuron range.
+    pub odour_range: Range<usize>,
+    /// Touch neuron range.
+    pub touch_range: Range<usize>,
+}
+
+/// Motor group ids and their neuron ranges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MotorGroups {
+    /// Forward motor pool.
+    pub forward: GroupId,
+    /// Left-turn motor pool.
+    pub left: GroupId,
+    /// Right-turn motor pool.
+    pub right: GroupId,
+    /// Forward motor neuron range.
+    pub forward_range: Range<usize>,
+    /// Left-turn neuron range.
+    pub left_range: Range<usize>,
+    /// Right-turn neuron range.
+    pub right_range: Range<usize>,
+}
+
+/// Exponential filter that converts motor spikes to mean firing rates.
+///
+/// Each channel's rate is the mean per-neuron rate of its motor pool, so the
+/// same thresholds work at every circuit size.
+#[derive(Clone, Debug)]
+pub struct MotorReadout {
+    tau_ms: f32,
+    rates: [f32; 3],
+    per_spike_hz: [f32; 3],
+}
+
+impl MotorReadout {
+    /// Create a readout for three motor pools.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tau_ms` is not positive or any pool is empty.
+    pub fn new(tau_ms: f32, sizes: [usize; 3]) -> Self {
+        assert!(
+            tau_ms.is_finite() && tau_ms > 0.0,
+            "tau_ms must be positive"
+        );
+        assert!(
+            sizes.iter().all(|&size| size > 0),
+            "motor pools must be non-empty"
+        );
+        let per_spike_hz = [
+            1000.0 / (tau_ms * sizes[0] as f32),
+            1000.0 / (tau_ms * sizes[1] as f32),
+            1000.0 / (tau_ms * sizes[2] as f32),
+        ];
+        Self {
+            tau_ms,
+            rates: [0.0; 3],
+            per_spike_hz,
+        }
+    }
+
+    /// Decay all rates and add this step's spikes.
+    pub fn update(&mut self, spikes: &[u32], groups: &MotorGroups, dt_ms: f32) {
+        let decay = (-dt_ms / self.tau_ms).exp();
+        for rate in &mut self.rates {
+            *rate *= decay;
+        }
+        for &spike in spikes {
+            let spike = spike as usize;
+            if groups.forward_range.contains(&spike) {
+                self.rates[0] += self.per_spike_hz[0];
+            } else if groups.left_range.contains(&spike) {
+                self.rates[1] += self.per_spike_hz[1];
+            } else if groups.right_range.contains(&spike) {
+                self.rates[2] += self.per_spike_hz[2];
+            }
+        }
+    }
+
+    /// Current filtered motor rates.
+    pub fn rates(&self) -> MotorRates {
+        MotorRates {
+            forward_hz: self.rates[0],
+            left_hz: self.rates[1],
+            right_hz: self.rates[2],
+        }
+    }
+
+    /// Clear the filter state.
+    pub fn reset(&mut self) {
+        self.rates = [0.0; 3];
+    }
+}
+
+/// Convert filtered motor rates to a body drive.
+pub fn decode_motor(rates: MotorRates, config: &MotorConfig) -> MotorDrive {
+    let forward_hz = (rates.forward_hz - config.forward_threshold_hz).max(0.0);
+    let left_hz = (rates.left_hz - config.turn_threshold_hz).max(0.0);
+    let right_hz = (rates.right_hz - config.turn_threshold_hz).max(0.0);
+    MotorDrive {
+        forward_hz,
+        // The left motor pool turns the body counter-clockwise (positive
+        // heading), so left-minus-right is the body's turn command.
+        turn_hz: left_hz - right_hz,
+    }
+}
+
+/// A complete phase-3 organism.
+#[derive(Debug)]
+pub struct Organism {
+    /// Spiking network.
+    pub network: Network,
+    /// Receptor groups.
+    pub receptors: ReceptorGroups,
+    /// Motor groups.
+    pub motors: MotorGroups,
+    /// Body state.
+    pub body: Body,
+    /// Sensory scene sampled by the receptors.
+    pub scene: SensoryScene,
+    /// Motor spike filter and readout.
+    pub readout: MotorReadout,
+    /// Wiring report.
+    pub projections: Vec<ProjectionReport>,
+    /// Configuration used to build the organism.
+    pub config: OrganismConfig,
+    /// Most recent sensor frame.
+    pub last_frame: SensorFrame,
+    /// Most recent filtered motor rates.
+    pub last_rates: MotorRates,
+    /// Most recent body drive.
+    pub last_drive: MotorDrive,
+    /// Most recent receptor currents.
+    pub last_currents: ReceptorCurrents,
+    background_draws: usize,
+}
+
+impl Organism {
+    /// Total neuron count.
+    pub fn neurons(&self) -> usize {
+        self.network.neurons()
+    }
+
+    /// Total synapse count.
+    pub fn synapses(&self) -> usize {
+        self.network.synapse_count()
+    }
+
+    /// Apply receptor currents for one frame.
+    pub fn apply_senses(&mut self, frame: &SensorFrame) -> Result<(), NetworkError> {
+        let currents = receptor_currents(frame, &self.config.senses);
+        self.last_currents = currents;
+        for neuron in self.receptors.vision_left_range.clone() {
+            self.network
+                .add_external_current(neuron, currents.vision_left_mv)?;
+        }
+        for neuron in self.receptors.vision_right_range.clone() {
+            self.network
+                .add_external_current(neuron, currents.vision_right_mv)?;
+        }
+        for neuron in self.receptors.odour_range.clone() {
+            self.network
+                .add_external_current(neuron, currents.odour_mv)?;
+        }
+        for neuron in self.receptors.touch_range.clone() {
+            self.network
+                .add_external_current(neuron, currents.touch_mv)?;
+        }
+        Ok(())
+    }
+
+    /// Advance the closed loop by one simulation step.
+    ///
+    /// Sensor frames are sampled from the current body pose before the network
+    /// step. Motor spikes from this step are filtered and integrated into the
+    /// body after the network step.
+    pub fn step(&mut self, rng: &mut Rng) -> Result<(), NetworkError> {
+        let frame = sample_scene(&self.scene, self.body.position(), self.body.heading);
+        self.last_frame = frame;
+        self.apply_senses(&frame)?;
+        self.apply_background(rng)?;
+
+        self.network.step();
+
+        let dt_ms = self.network.dt_ms();
+        self.readout
+            .update(self.network.last_spikes(), &self.motors, dt_ms);
+        self.last_rates = self.readout.rates();
+        self.last_drive = decode_motor(self.last_rates, &self.config.motor);
+        self.body.step(self.last_drive, dt_ms / 1000.0);
+        Ok(())
+    }
+
+    fn apply_background(&mut self, rng: &mut Rng) -> Result<(), NetworkError> {
+        // Tonic drive. Receptors receive their own sensor currents, so only
+        // the processing and motor populations get this extra bias.
+        let local = self.network.group_id("local").expect("built above");
+        let inhibitory = self.network.group_id("inhibitory").expect("built above");
+        let (local_start, local_len) = {
+            let group = self.network.group(local).expect("built above");
+            (group.start, group.len())
+        };
+        for neuron in self.network.group(local).expect("built above").range() {
+            self.network
+                .add_external_current(neuron, self.config.drive.local_tonic_mv)?;
+        }
+        for neuron in self.network.group(inhibitory).expect("built above").range() {
+            self.network
+                .add_external_current(neuron, self.config.drive.inhibitory_tonic_mv)?;
+        }
+        for neuron in self.motors.forward_range.clone() {
+            self.network
+                .add_external_current(neuron, self.config.drive.motor_tonic_mv)?;
+        }
+        for neuron in self.motors.left_range.clone() {
+            self.network
+                .add_external_current(neuron, self.config.drive.motor_tonic_mv)?;
+        }
+        for neuron in self.motors.right_range.clone() {
+            self.network
+                .add_external_current(neuron, self.config.drive.motor_tonic_mv)?;
+        }
+
+        let probability = self.config.drive.background_hz * self.network.dt_ms() / 1000.0;
+        for _ in 0..self.background_draws {
+            let target = local_start + rng.range_usize(0, local_len - 1);
+            if rng.chance(probability) {
+                self.network
+                    .add_input_pulse(target, self.config.drive.background_kick_mv)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Build a phase-3 organism.
+///
+/// Group shares are fixed: 6% left vision, 6% right vision, 4% odour, 4% touch,
+/// 48% local excitatory, 20% inhibitory, and 4% for each of three motor pools.
+/// The remainder goes to the local population, so sizes stay exact after
+/// rounding. Projection probabilities scale by `100 / N` like the phase-2
+/// circuit.
+pub fn build_organism(config: &OrganismConfig) -> Result<Organism, NetworkError> {
+    config.validate()?;
+
+    let vision_left_count = share(config.neurons, 6);
+    let vision_right_count = share(config.neurons, 6);
+    let odour_count = share(config.neurons, 4);
+    let touch_count = share(config.neurons, 4);
+    let inhibitory_count = share(config.neurons, 20);
+    let forward_count = share(config.neurons, 4);
+    let left_count = share(config.neurons, 4);
+    let right_count = share(config.neurons, 4);
+    let reserved = vision_left_count
+        + vision_right_count
+        + odour_count
+        + touch_count
+        + inhibitory_count
+        + forward_count
+        + left_count
+        + right_count;
+    if reserved >= config.neurons {
+        return Err(NetworkError::InvalidProjection(
+            "not enough neurons left for the local group",
+        ));
+    }
+    let local_count = config.neurons - reserved;
+
+    let mut network = Network::new(config.dt_ms, 64)?;
+    network.set_learning_enabled(config.plasticity);
+
+    let excitatory = NeuronParams::default();
+    let inhibitory = NeuronParams::fast_inhibitory();
+    let motor_params = NeuronParams {
+        v_threshold: -54.0,
+        tau_m: 15.0,
+        ..NeuronParams::default()
+    };
+
+    let vision_left = network.add_group(
+        "vision_left",
+        vision_left_count,
+        NeuronKind::Excitatory,
+        excitatory,
+    )?;
+    let vision_right = network.add_group(
+        "vision_right",
+        vision_right_count,
+        NeuronKind::Excitatory,
+        excitatory,
+    )?;
+    let odour = network.add_group("odour", odour_count, NeuronKind::Excitatory, excitatory)?;
+    let touch = network.add_group("touch", touch_count, NeuronKind::Excitatory, excitatory)?;
+    let local = network.add_group("local", local_count, NeuronKind::Excitatory, excitatory)?;
+    let inhibitory = network.add_group(
+        "inhibitory",
+        inhibitory_count,
+        NeuronKind::Inhibitory,
+        inhibitory,
+    )?;
+    let motor_forward = network.add_group(
+        "motor_forward",
+        forward_count,
+        NeuronKind::Excitatory,
+        motor_params,
+    )?;
+    let motor_left = network.add_group(
+        "motor_left",
+        left_count,
+        NeuronKind::Excitatory,
+        motor_params,
+    )?;
+    let motor_right = network.add_group(
+        "motor_right",
+        right_count,
+        NeuronKind::Excitatory,
+        motor_params,
+    )?;
+
+    let range = |id: GroupId| network.group(id).expect("just added").range();
+    let vision_left_range = range(vision_left);
+    let vision_right_range = range(vision_right);
+    let odour_range = range(odour);
+    let touch_range = range(touch);
+    let forward_range = range(motor_forward);
+    let left_range = range(motor_left);
+    let right_range = range(motor_right);
+
+    let scale = (100.0 / config.neurons as f32).min(1.0);
+    let mut rng = Rng::new(config.seed);
+    let mut projections = Vec::with_capacity(32);
+
+    let mut wire = |name: &'static str,
+                    pre: GroupId,
+                    post: GroupId,
+                    probability: f32,
+                    weight_mean: f32,
+                    weight_jitter: f32,
+                    delay_min_steps: u16,
+                    delay_max_steps: u16|
+     -> Result<(), NetworkError> {
+        let synapses = network.connect_random(
+            pre,
+            post,
+            RandomProjection {
+                probability,
+                weight_mean,
+                weight_jitter,
+                delay_min_steps,
+                delay_max_steps,
+            },
+            &mut rng,
+        )?;
+        projections.push(ProjectionReport { name, synapses });
+        Ok(())
+    };
+
+    // Every receptor pool feeds the local and inhibitory populations.
+    wire(
+        "vision_left -> local",
+        vision_left,
+        local,
+        0.35 * scale,
+        8.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "vision_right -> local",
+        vision_right,
+        local,
+        0.35 * scale,
+        8.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire("odour -> local", odour, local, 0.35 * scale, 8.0, 2.0, 1, 6)?;
+    wire("touch -> local", touch, local, 0.35 * scale, 8.0, 2.0, 1, 6)?;
+    wire(
+        "vision_left -> inhibitory",
+        vision_left,
+        inhibitory,
+        0.25 * scale,
+        8.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "vision_right -> inhibitory",
+        vision_right,
+        inhibitory,
+        0.25 * scale,
+        8.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "odour -> inhibitory",
+        odour,
+        inhibitory,
+        0.25 * scale,
+        8.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "touch -> inhibitory",
+        touch,
+        inhibitory,
+        0.25 * scale,
+        8.0,
+        2.0,
+        1,
+        6,
+    )?;
+
+    // Recurrent excitatory and feedback inhibitory circuitry.
+    wire("local -> local", local, local, 0.18 * scale, 6.0, 1.5, 1, 8)?;
+    wire(
+        "local -> inhibitory",
+        local,
+        inhibitory,
+        0.30 * scale,
+        8.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "inhibitory -> local",
+        inhibitory,
+        local,
+        0.32 * scale,
+        28.0,
+        6.0,
+        1,
+        4,
+    )?;
+    wire(
+        "inhibitory -> inhibitory",
+        inhibitory,
+        inhibitory,
+        0.08 * scale,
+        16.0,
+        4.0,
+        1,
+        4,
+    )?;
+
+    // Motor readout. Local activity is the main drive; the direct receptor
+    // projections below add a fast sensor-to-motor path.
+    wire(
+        "local -> motor_forward",
+        local,
+        motor_forward,
+        0.20 * scale,
+        5.0,
+        2.0,
+        1,
+        8,
+    )?;
+    wire(
+        "local -> motor_left",
+        local,
+        motor_left,
+        0.20 * scale,
+        5.0,
+        2.0,
+        1,
+        8,
+    )?;
+    wire(
+        "local -> motor_right",
+        local,
+        motor_right,
+        0.20 * scale,
+        5.0,
+        2.0,
+        1,
+        8,
+    )?;
+
+    // Direct receptor projections give the network a fast sensor-to-motor
+    // path. Vision is lateralised: the left eye excites the left-turn pool
+    // more than the right pole, so a light to the body's left produces a left
+    // turn (positive phototaxis). Odour and touch only throttle forward.
+    wire(
+        "vision_left -> motor_forward",
+        vision_left,
+        motor_forward,
+        0.25 * scale,
+        12.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "vision_left -> motor_left",
+        vision_left,
+        motor_left,
+        0.30 * scale,
+        12.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "vision_left -> motor_right",
+        vision_left,
+        motor_right,
+        0.05 * scale,
+        12.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "vision_right -> motor_forward",
+        vision_right,
+        motor_forward,
+        0.25 * scale,
+        12.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "vision_right -> motor_left",
+        vision_right,
+        motor_left,
+        0.05 * scale,
+        12.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "vision_right -> motor_right",
+        vision_right,
+        motor_right,
+        0.30 * scale,
+        12.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "odour -> motor_forward",
+        odour,
+        motor_forward,
+        0.25 * scale,
+        12.0,
+        2.0,
+        1,
+        6,
+    )?;
+    wire(
+        "touch -> motor_forward",
+        touch,
+        motor_forward,
+        0.25 * scale,
+        8.0,
+        1.5,
+        1,
+        6,
+    )?;
+
+    network.finalize();
+
+    let background_draws = local_count.div_ceil(21).max(1);
+    let body = Body::new(config.body);
+    let readout = MotorReadout::new(
+        config.motor.filter_tau_ms,
+        [forward_range.len(), left_range.len(), right_range.len()],
+    );
+    let last_frame = sample_scene(&config.scene, body.position(), body.heading);
+
+    Ok(Organism {
+        network,
+        receptors: ReceptorGroups {
+            vision_left,
+            vision_right,
+            odour,
+            touch,
+            vision_left_range,
+            vision_right_range,
+            odour_range,
+            touch_range,
+        },
+        motors: MotorGroups {
+            forward: motor_forward,
+            left: motor_left,
+            right: motor_right,
+            forward_range,
+            left_range,
+            right_range,
+        },
+        body,
+        scene: config.scene,
+        readout,
+        projections,
+        config: *config,
+        last_frame,
+        last_rates: MotorRates::default(),
+        last_drive: MotorDrive::default(),
+        last_currents: ReceptorCurrents::default(),
+        background_draws,
+    })
+}
+
+fn share(neurons: usize, percent: usize) -> usize {
+    ((neurons * percent + 50) / 100).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group_motor_ranges() -> MotorGroups {
+        MotorGroups {
+            forward: 0,
+            left: 1,
+            right: 2,
+            forward_range: 0..4,
+            left_range: 4..8,
+            right_range: 8..12,
+        }
+    }
+
+    #[test]
+    fn motor_readout_normalises_by_pool_size() {
+        let mut readout = MotorReadout::new(100.0, [4, 4, 4]);
+        let groups = group_motor_ranges();
+        let mut sum = 0.0;
+        let mut count = 0;
+        for step in 0..1_000 {
+            let spikes: &[u32] = if step % 100 == 0 { &[0, 1, 2, 3] } else { &[] };
+            readout.update(spikes, &groups, 1.0);
+            if step >= 900 {
+                sum += readout.rates().forward_hz;
+                count += 1;
+            }
+        }
+        let mean = sum / count as f32;
+        assert!((mean - 10.0).abs() < 0.5, "mean forward = {mean}");
+        assert_eq!(readout.rates().left_hz, 0.0);
+        assert_eq!(readout.rates().right_hz, 0.0);
+    }
+
+    #[test]
+    fn motor_readout_separates_left_and_right() {
+        let mut readout = MotorReadout::new(100.0, [1, 1, 1]);
+        let groups = MotorGroups {
+            forward: 0,
+            left: 1,
+            right: 2,
+            forward_range: 0..1,
+            left_range: 1..2,
+            right_range: 2..3,
+        };
+        readout.update(&[2], &groups, 1.0);
+        assert!(readout.rates().right_hz > 0.0);
+        assert_eq!(readout.rates().left_hz, 0.0);
+    }
+
+    #[test]
+    fn decoding_subtracts_thresholds_and_turns_towards_the_higher_side() {
+        let config = MotorConfig::default();
+        // Left pool higher: positive (counter-clockwise) turn.
+        let drive = decode_motor(
+            MotorRates {
+                forward_hz: 6.0,
+                left_hz: 2.0,
+                right_hz: 5.0,
+            },
+            &config,
+        );
+        assert!((drive.forward_hz - 5.0).abs() < 1e-6);
+        assert!(drive.turn_hz < 0.0);
+
+        // Right pool higher: negative (clockwise) turn.
+        let drive = decode_motor(
+            MotorRates {
+                forward_hz: 0.0,
+                left_hz: 5.0,
+                right_hz: 2.0,
+            },
+            &config,
+        );
+        assert_eq!(drive.forward_hz, 0.0);
+        assert!(drive.turn_hz > 0.0);
+    }
+
+    #[test]
+    fn organism_groups_cover_every_neuron() {
+        for neurons in [100, 1_000] {
+            let organism = build_organism(&OrganismConfig::new(neurons)).unwrap();
+            assert_eq!(organism.neurons(), neurons);
+            let covered: usize = organism
+                .network
+                .groups()
+                .iter()
+                .map(|group| group.len())
+                .sum();
+            assert_eq!(covered, neurons);
+            assert!(organism.synapses() > 0);
+            let reported: usize = organism.projections.iter().map(|p| p.synapses).sum();
+            assert_eq!(reported, organism.synapses());
+        }
+    }
+
+    #[test]
+    fn same_seed_builds_the_same_organism() {
+        let a = build_organism(&OrganismConfig::new(100)).unwrap();
+        let b = build_organism(&OrganismConfig::new(100)).unwrap();
+        assert_eq!(a.network.synapses(), b.network.synapses());
+        assert_eq!(a.projections, b.projections);
+        assert_eq!(a.body, b.body);
+        assert_eq!(a.receptors, b.receptors);
+    }
+
+    #[test]
+    fn receptor_currents_reach_the_right_pools() {
+        let mut organism = build_organism(&OrganismConfig::new(100)).unwrap();
+        let frame = SensorFrame {
+            vision_left: 1.0,
+            vision_right: 0.0,
+            odour: 0.5,
+            touch: 0.25,
+        };
+        organism.apply_senses(&frame).unwrap();
+        for neuron in organism.receptors.vision_left_range.clone() {
+            assert!(
+                organism.network.external_current(neuron).unwrap()
+                    > organism
+                        .network
+                        .external_current(organism.receptors.vision_right_range.start)
+                        .unwrap()
+            );
+        }
+        let odour = organism.receptors.odour_range.start;
+        assert!((organism.network.external_current(odour).unwrap() - 18.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn motor_spikes_move_the_body() {
+        let mut organism = build_organism(&OrganismConfig::new(100)).unwrap();
+        let start = organism.body.position();
+        let mut rng = Rng::new(1);
+        for _ in 0..2_000 {
+            for neuron in organism.motors.forward_range.clone() {
+                organism.network.add_external_current(neuron, 80.0).unwrap();
+            }
+            organism.step(&mut rng).unwrap();
+        }
+        assert!(organism.body.distance_travelled > 0.1);
+        assert_ne!(organism.body.position(), start);
+    }
+
+    #[test]
+    fn closed_loop_is_deterministic_for_a_seed() {
+        let mut a = build_organism(&OrganismConfig::new(100)).unwrap();
+        let mut b = build_organism(&OrganismConfig::new(100)).unwrap();
+        let mut rng_a = Rng::new(99);
+        let mut rng_b = Rng::new(99);
+        for _ in 0..1_000 {
+            a.step(&mut rng_a).unwrap();
+            b.step(&mut rng_b).unwrap();
+        }
+        assert_eq!(a.body.position(), b.body.position());
+        assert_eq!(a.body.heading, b.body.heading);
+        assert_eq!(a.last_rates, b.last_rates);
+        assert_eq!(a.network.total_spikes(), b.network.total_spikes());
+    }
+
+    #[test]
+    fn a_side_light_biases_turning_toward_it() {
+        let steering = |light: [f64; 2]| {
+            let mut config = OrganismConfig::new(1_000);
+            config.plasticity = false;
+            config.scene = SensoryScene {
+                light,
+                light_intensity: 1.0,
+                odour: [-2_000.0, -2_000.0],
+                odour_intensity: 0.0,
+                touch_x: 1.0e9,
+                touch_range: 0.0,
+            };
+            let mut organism = build_organism(&config).unwrap();
+            let mut rng = Rng::new(11);
+            let mut turn = 0.0f64;
+            for _ in 0..6_000 {
+                organism.step(&mut rng).unwrap();
+                turn += f64::from(organism.last_drive.turn_hz);
+            }
+            turn
+        };
+
+        let left = steering([300.0, 150.0]);
+        let right = steering([300.0, -150.0]);
+        assert!(left > 0.0, "light on the left should turn left, got {left}");
+        assert!(
+            right < 0.0,
+            "light on the right should turn right, got {right}"
+        );
+    }
+}

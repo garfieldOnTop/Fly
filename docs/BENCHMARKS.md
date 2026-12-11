@@ -1,4 +1,4 @@
-# Benchmarks — Phases 1–2
+# Benchmarks — Phases 1–3
 
 These are engineering measurements of the neural engine, not biological claims
 and not a guarantee for other machines. Re-run them on the machine that matters.
@@ -27,6 +27,9 @@ cargo run --release --bin brain-bench -- --steps 5000 --no-plasticity
 cargo run --release --bin brain-stability -- --neurons 1000 --seeds 10 --duration 60
 cargo run --release --bin brain-stability -- --neurons 10000 --seeds 3 --duration 180
 cargo run --release --bin brain-stability -- --neurons 1000 --seeds 3 --duration 60 --no-plasticity
+cargo run --release --bin fly-organism -- --neurons 1000 --duration 20
+cargo run --release --bin fly-organism -- --neurons 1000 --duration 300
+cargo run --release --bin fly-organism -- --neurons 1000 --duration 20 --no-plasticity
 ```
 
 The benchmark:
@@ -43,6 +46,10 @@ mean firing rate, memory estimate, and STDP counters.
 The stability sweep builds the phase-2 three-group circuit, applies tonic and
 Poisson drive, stimulates for 2 s every 10 s, and checks silence,
 hyperactivity, active fraction, and weight drift.
+
+The organism runs the phase-3 nine-group circuit closed-loop: sensor sampling,
+receptor currents, network step, motor filtering, and body integration all occur
+inside the timed loop.
 
 ## Results — default 10,000 neurons / 500,000 synapses
 
@@ -179,7 +186,67 @@ and add homeostasis if drift approaches the 50% bound or the stimulus response
 disappears. This is a measured decision, not a claim that homeostasis is
 unnecessary in biology.
 
-## Interpretation against the phase-1 targets
+## Results — phase-3 organism (closed loop)
+
+These runs include sensor sampling, the spiking network, motor filtering, body
+integration, and STDP. Default scene: light `(250, 180)`, odour `(-200, 220)`,
+touch surface `x = 400`. The fly starts at the origin facing positive x.
+
+```text
+cargo run --release --bin fly-organism -- --neurons N --duration 20
+```
+
+| Metric | 100 neurons | 1,000 neurons | 10,000 neurons |
+| --- | --- | --- | --- |
+| Synapses | 16,142 | 16,123 | 158,401 |
+| Steps | 80,000 | 80,000 | 80,000 |
+| Steps/s | 856,762 | 160k–185k | 14,990 |
+| Real-time factor | 214.2× | 40–46× | 3.7× |
+| Heap estimate | 0.07 MiB | 0.67 MiB | 8.24 MiB |
+| Final position | (258.9, 170.9) | (237.3, 150.6) | (256.7, 92.9) |
+| Path length | 342.4 | 492.5 | 449.4 |
+| Net displacement | 310.3 | 281.1 | 273.0 |
+| Forward motor mean | 11.08 Hz | 16.61 Hz | 15.84 Hz |
+| Left motor mean | 11.20 Hz | 15.60 Hz | 11.22 Hz |
+| Right motor mean | 10.92 Hz | 13.04 Hz | 12.27 Hz |
+
+The light is at `(250, 180)`, so all three scales end within roughly 10–90 world
+units of it. The path is not scripted: the heading changes because left/right
+motor rates differ, and those rates differ because the visual receptor pools
+receive different currents as the body turns.
+
+Representative 1,000-neuron group rates over 20 s: vision left ~15.8 Hz, vision
+right ~17.3 Hz, local ~15.9 Hz, inhibitory ~13.8 Hz, motor forward ~17.4 Hz,
+motor left ~15.7 Hz, motor right ~14.7 Hz.
+
+### 300 s run
+
+`cargo run --release --bin fly-organism -- --neurons 1000 --duration 300`:
+
+| Metric | Result |
+| --- | --- |
+| Steps | 1,200,000 |
+| Wall time | 6.48 s |
+| Steps/s | 185,315 |
+| Real-time factor | 46.3× |
+| Path length | 10,156 world units |
+| Final position | (263.9, 228.0) — still near the light |
+| Local rate | 16.53 Hz |
+| Inhibitory rate | 15.48 Hz |
+| Motor forward / left / right | 22.99 / 24.05 / 19.58 Hz |
+| Mean weight drift | +9.2% |
+
+Activity does not die and does not run away over 300 s. The fly keeps circling
+the light. This is a stability check, not a biological claim.
+
+### Plasticity-off control
+
+The same 20 s, 1,000-neuron run with `--no-plasticity` still reaches the light
+(final position about `(267, 195)`, forward motor mean 12.76 Hz). The basic
+sensorimotor loop therefore depends on the wired network and receptor input, not
+on STDP. STDP changes details and drift, not the existence of the behaviour.
+
+
 
 The brief's initial goals include 10,000 neurons, 250k–500k synapses, 30–60
 simulation updates per second, ~1 GB RAM, and lightweight rendering.
@@ -189,13 +256,14 @@ simulation updates per second, ~1 GB RAM, and lightweight rendering.
 | 10,000 neurons | Benchmarked |
 | 250k–500k synapses | 500k benchmarked |
 | 30–60 updates/s | Exceeded at the neural-step level (16k steps/s); rendering and desktop overhead are not implemented yet |
-| ~1 GB RAM | ~13 MiB for the network at 10k/500k |
-| Lightweight rendering | Not implemented (phase 3/7) |
+| ~1 GB RAM | ~13 MiB for the network at 10k/500k, ~8.2 MiB for the 10k organism |
+| Lightweight rendering | Not implemented (phase 7) |
 
 At `dt = 0.25 ms`, real-time simulation needs 4,000 steps/s. The network achieves
-about 16.2k steps/s with STDP, so there is roughly 4× headroom before accounting
-for the body, senses, rendering, and desktop integration. That headroom will
-shrink when those layers exist; phase 8 will profile the whole application.
+about 16.2k steps/s with STDP, and the full 10k closed-loop organism reaches
+about 15k steps/s. Body, sensors, and motor decoding are already inside those
+organism numbers; rendering and desktop integration are not. Phase 8 will
+profile the whole application once the overlay exists.
 
 ## Caveats
 
@@ -210,3 +278,7 @@ shrink when those layers exist; phase 8 will profile the whole application.
 - `f32` operations and `exp` calls can differ slightly across platforms.
 - Timing 5,000 steps (1.25 s simulated) is enough for phase 1 but not a
   substitute for long-duration profiling.
+- The organism scene is a placeholder. Its path is a demonstration that the
+  loop works, not evidence of navigation, learning, or insect cognition.
+- Organism wall time includes sensor sampling, motor filtering, and body
+  integration, so it is not directly comparable to the raw network benchmark.

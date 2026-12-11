@@ -24,6 +24,10 @@ path = "src/bin/brain_bench.rs"
 name = "brain-stability"
 path = "src/bin/stability.rs"
 
+[[bin]]
+name = "fly-organism"
+path = "src/bin/organism.rs"
+
 [dependencies]
 
 [profile.release]

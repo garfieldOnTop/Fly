@@ -1,32 +1,39 @@
-# Architecture — Phase 2 neural engine
+# Architecture — Phase 3 organism
 
 This document explains what is implemented, why it is built this way, and where
 the model stops being biological. It is the engineering companion to the code.
 
 ## 1. Scope
 
-Phases 1–2 provide a headless spiking neural network and a reusable circuit:
+Phases 1–3 provide a headless spiking neural network, a reusable circuit, and a
+closed sensorimotor organism:
 
 - leaky integrate-and-fire (LIF) neurons,
 - delayed excitatory and inhibitory synapses,
 - sparse structure-of-arrays (SoA) storage,
 - pair-based STDP with soft bounds,
 - a three-group circuit that scales from 100 to 10,000 neurons,
+- a nine-group organism with vision, odour, and touch receptors,
+- filtered motor readout and 2D body physics,
 - deterministic simulation, group-level inspection, and stability tooling.
 
-It does **not** contain a fly body, a world, senses, metabolism, a renderer, a
-Windows overlay, persistence, or a dashboard. Those arrive in later phases. The
-neural engine is a standalone library (`src/lib.rs`) and has no platform code.
+It does **not** contain a world, food, obstacles, metabolism, reward learning, a
+renderer, a Windows overlay, persistence, or a dashboard. Those arrive in later
+phases. The neural engine, body, and senses form a standalone library
+(`src/lib.rs`) with no platform code.
 
 ## 2. Layering
 
 ```text
-binaries (main.rs, brain_bench.rs, stability.rs)
+binaries (main.rs, brain_bench.rs, stability.rs, organism.rs)
             │
             ▼
-circuit (groups, wiring, drive)     monitoring (read-only snapshots)
-            │                                  ▲
-            ▼                                  │
+organism (senses → spiking network → motor readout → body)
+            │                         │
+            ▼                         ▼
+circuit (groups, wiring, drive)   monitoring (read-only snapshots)
+            │
+            ▼
 brain::network  ── simulation loop, CSR, delays, STDP integration
    │       │
    │       ├── brain::neuron     parameters, kinds
@@ -38,8 +45,9 @@ rng (deterministic xorshift64*)
 ```
 
 The dependency direction is one-way. `network` knows about neurons, synapses,
-plasticity, and learning; `circuit` drives the network; `monitoring` only reads
-it. None of them know about rendering or Windows.
+plasticity, and learning; `circuit` and `organism` drive the network; `body` and
+`senses` are small leaf models; `monitoring` only reads the network. None of them
+know about rendering or Windows.
 
 ## 3. Units and conventions
 
@@ -301,9 +309,9 @@ Groups and synapses are validated at construction, not at simulation time.
 
 ## 11. Testing strategy
 
-`cargo test` runs 45 tests:
+`cargo test` runs 66 tests:
 
-**Unit tests (32)** cover:
+**Unit tests (53)** cover:
 
 - neuron parameter validation and rheobase,
 - exact single-pulse PSP peak (including equal time constants),
@@ -312,6 +320,11 @@ Groups and synapses are validated at construction, not at simulation time.
 - learning counters,
 - RNG determinism, ranges, and extremes,
 - circuit group proportions, in-degree scaling, determinism, and consistency,
+- body integration, drag, speed/turn limits, and angle wrapping,
+- sensor clamping, distance attenuation, eye asymmetry, and touch proximity,
+- motor filtering, pool normalisation, threshold decoding, and turn sign,
+- organism group coverage, determinism, receptor routing, motor-driven motion,
+  and closed-loop light steering,
 - group snapshots, connectivity matrix, weight summary, and activity traces.
 
 **Integration tests (13)** use only the public API and specify behaviour:
@@ -334,15 +347,16 @@ they are intentionally behavioural rather than implementation-coupled.
 
 ## 12. Performance decisions
 
-Current decisions (phases 1–2):
+Current decisions (phases 1–3):
 
 - **SoA + packed synapses + CSR.** Cache-friendly, no per-neuron allocation.
 - **Pre-allocated delay ring and spike buffer.** No step-time allocation.
 - **Single-threaded.** The rules say benchmark before parallelising. On the
   reference Ryzen 5 3400G, 10k neurons / 500k synapses with STDP run at about
-  16k steps/s (0.062 ms/step), and the 10k phase-2 circuit runs at about 9k
-  steps/s. Both are above the real-time requirement at `dt = 0.25 ms`. Rayon
-  would add complexity without a demonstrated need yet.
+  16k steps/s (0.062 ms/step), the 10k phase-2 circuit runs at about 9k steps/s,
+  and the 10k phase-3 organism runs at about 15k steps/s. All are above the
+  real-time requirement at `dt = 0.25 ms` (4,000 steps/s). Rayon would add
+  complexity without a demonstrated need yet.
 - **No GPU.** Rendering is not implemented; the neural engine is compute-light
   at this scale.
 - **`f32` state, `f64` time.** Voltages and weights do not need `f64`; absolute
@@ -358,24 +372,24 @@ close to being challenged (~13 MiB at 10k/500k).
 
 | Feature | Why it is absent now |
 | --- | --- |
-| Body / physics | Phase 3; the brain must be validated first. |
-| Senses | Phase 3; they will map world state to input currents/spikes. |
-| Hunger, energy, sleep | Phase 4; motivational input, not scripted actions. |
+| Flying / altitude / landing | Phase 3 is ground locomotion only; flight physics and wings come later. |
+| Feeding, rest, sleep, metabolism | Phase 4; motivational input, not scripted actions. |
 | Reward / memory | Phase 5; STDP alone is not reward learning. |
-| World, food, light | Phase 6. |
+| World, food, obstacles, real light/odour fields | Phase 6; phase 3 uses a placeholder scene. |
 | Overlay / click-through | Phase 7; Windows-specific code must stay outside the brain. |
 | Saves | Phase 7; versioned format and atomic writes are needed. |
-| Dashboard | Phase 7/8; terminal inspection is enough for phase 1. |
-| Sprites | Phase 3; no visual state exists yet. |
+| Dashboard | Phase 7/8; terminal inspection is enough for now. |
+| Sprites / animation | Phase 7; phase 3 reports body state as numbers and ASCII. |
 
 ## 14. How later phases connect
 
-- **Sensory encoding (phase 3/6):** convert visual/olfactory/tactile estimates
-  into `add_input_pulse` calls or spikes from dedicated receptor groups. Sensory
-  information must not directly set motor state.
-- **Motor decoding (phase 3):** read activity from motor groups (for example
-  filtered spike rates) and map it to forces/turning. The mapping is physical,
-  not an animation script.
+- **Sensory encoding (phase 3/6):** phase 3 converts placeholder visual,
+  olfactory, and tactile estimates into receptor-group currents; phase 6 will
+  replace the placeholder scene with a real world. Sensory information must not
+  directly set motor state.
+- **Motor decoding (phase 3):** phase 3 filters spikes from three motor pools
+  and maps them to forward speed and turn rate. The mapping is physical, not an
+  animation script; later phases can add flight, feeding, and rest pools.
 - **Motivation (phase 4):** hunger/energy should modulate sensory gain,
   background currents, or neuromodulatory signals that alter plasticity — not
   call `walk_to_food()`.
@@ -551,3 +565,178 @@ The drift is slow but not proven to stop, so the decision is deliberately
 provisional: phase 4/8 should re-measure over hours and add a homeostatic
 mechanism if drift approaches a bound or activity loses its stimulus response.
 Soft STDP bounds and E/I balance are enough at present.
+
+## 19. Phase 3 organism
+
+### 19.1 Scope and the honesty rule
+
+Phase 3 adds a body, receptors, and a closed loop. The rule is simple: **the body
+integrates only a drive decoded from motor-neuron spikes**. There is no scripted
+path, no `walk_to_light()` call, and no direct sensor-to-body shortcut.
+
+The phase-3 scope is ground locomotion: forward speed and turning. Flying,
+altitude, take-off/landing, feeding, resting, collision, and real vision or
+olfaction remain TODO for later phases.
+
+### 19.2 Nine-group network
+
+`organism::build_organism` builds one network at 100, 1,000, or 10,000 neurons
+with fixed shares:
+
+| Group | Share | Transmitter | Role |
+| --- | --- | --- | --- |
+| `vision_left` | 6% | excitatory | left-eye receptor pool |
+| `vision_right` | 6% | excitatory | right-eye receptor pool |
+| `odour` | 4% | excitatory | odour receptor pool |
+| `touch` | 4% | excitatory | touch receptor pool |
+| `local` | remainder | excitatory | recurrent processing |
+| `inhibitory` | 20% | inhibitory | feedback inhibition |
+| `motor_forward` | 4% | excitatory | forward motor pool |
+| `motor_left` | 4% | excitatory | left-turn motor pool |
+| `motor_right` | 4% | excitatory | right-turn motor pool |
+
+At 100 neurons the groups are 6 / 6 / 4 / 4 / 48 / 20 / 4 / 4 / 4; at 1,000 they
+are 60 / 60 / 40 / 40 / 480 / 200 / 40 / 40 / 40; at 10,000 they are
+600 / 600 / 400 / 400 / 4,800 / 2,000 / 400 / 400 / 400. The remainder goes to
+`local`, so every neuron is covered exactly.
+
+Projection probabilities are multiplied by `min(1, 100 / N)`, as in phase 2, so
+the expected in-degree stays comparable across scales. Receptor pools project to
+local and inhibitory populations. Local recurrent excitation and feedback
+inhibition use the phase-2 weights. Motor pools receive recurrent local input and
+direct receptor input.
+
+Vision is wired laterally:
+
+```text
+vision_left  -> motor_forward, motor_left  (stronger), motor_right (weak)
+vision_right -> motor_forward, motor_right (stronger), motor_left  (weak)
+odour        -> motor_forward
+touch        -> motor_forward
+```
+
+A light on the body's left therefore excites the left-turn pool more than the
+right one, and the body turns toward the light. This is a hand-designed
+reflex-like pathway, not learning. At 1,000 neurons the left-vision to left-motor
+projection has about 75 synapses and to right-motor about 11; the right-vision
+projections mirror it (about 85 vs 15).
+
+### 19.3 Receptor encoding
+
+`senses::SensorFrame` holds four normalised intensities. `receptor_currents`
+maps them to one-step currents:
+
+```text
+I_vision = tonic + vision_gain * intensity
+I_odour  = tonic + odour_gain  * concentration
+I_touch  = tonic + touch_gain  * contact
+```
+
+Everything is clamped to `[0, 1]` first, so a bad or non-finite sensor value
+cannot inject an absurd current. Tonic current is present even in darkness or
+silence.
+
+The phase-3 `SensoryScene` is a placeholder:
+
+- a point light at `(250, 180)`, attenuated as `1 / (1 + d / 400)`;
+- an odour source at `(-200, 220)`, decaying as `exp(-d / 250)`;
+- a vertical touch surface at `x = 400` with an 80-unit range;
+- two eyes offset by ±0.45 rad from the heading with a Gaussian angular response
+  of width 0.55 rad.
+
+`sample_scene` turns body pose into a frame. This is receptor encoding, not
+perception: there is no image, no odour field, no object recognition, and no
+texture. Phase 6 replaces this with a real world.
+
+### 19.4 Drive, not behaviour
+
+`Organism::step` runs this order:
+
+1. sample the scene at the current body pose,
+2. inject receptor currents into the four receptor pools,
+3. add tonic currents to local, inhibitory, and motor pools,
+4. add a low-rate ambient pulse stream to random local neurons,
+5. step the spiking network,
+6. filter this step's motor spikes into per-pool rates,
+7. decode forward and turn drive,
+8. integrate the body with `dt`.
+
+Tonic currents are set slightly above rheobase for the local population (16 mV)
+so it keeps a low, self-sustaining rate; inhibition shapes it. Motor pools get
+3 mV, below rheobase, so they fire mainly when local activity drives them. The
+ambient stream (40 Hz of draws, 60 mV pulses) adds irregularity. These are
+simulation parameters chosen for a stable, moving organism, not measurements
+from *Drosophila*.
+
+### 19.5 Motor readout
+
+Each motor pool's rate is an exponential mean of its spikes:
+
+```text
+rate <- rate * exp(-dt / tau)  +  spikes_in_pool * 1000 / (tau * pool_size)
+```
+
+Dividing by pool size makes the same thresholds work at every circuit size.
+`decode_motor` subtracts a forward threshold (1 Hz) and a turn threshold (0.5 Hz):
+
+```text
+forward = max(forward_rate - forward_threshold, 0)
+turn    = max(left_rate - turn_threshold, 0)
+        - max(right_rate - turn_threshold, 0)
+```
+
+Positive turn is counter-clockwise (left). The filter time constant is 100 ms.
+
+### 19.6 Body physics
+
+The body is a point mass with heading:
+
+```text
+dv/dt    = thrust_gain * forward - linear_drag * v
+domega/dt = turn_gain * turn - turn_drag * omega
+dheading/dt = omega
+dx/dt    = v * cos(heading)
+dy/dt    = v * sin(heading)
+```
+
+Speed is clamped to `[0, max_speed]`; turn rate is clamped to
+`±max_turn_rate`; heading is wrapped to `[-pi, pi)`. Defaults: `thrust_gain = 1`,
+`linear_drag = 0.6`, `turn_gain = 2`, `turn_drag = 4`, `max_speed = 40`,
+`max_turn_rate = 3`.
+
+The body has no collision geometry, friction anisotropy, articulated legs, or
+aerodynamics. Those are later-phase work.
+
+### 19.7 Measured behaviour
+
+At 1,000 neurons, 20 s, seed 42, STDP on:
+
+- the fly leaves the origin, turns toward the light as left-eye input rises, and
+  reverses the turn when the light crosses to the right eye;
+- it reaches the light neighbourhood around 14 s and then circles it;
+- motor means are roughly forward 17 Hz, left 16 Hz, right 13 Hz; group rates are
+  local ~16 Hz, inhibitory ~14 Hz;
+- path length is about 490 world units, net displacement about 280;
+- 160k–185k steps/s (about 40–46× real time) and 0.67 MiB.
+
+At 100 neurons it reaches the light too, at 857k steps/s (214× real time) and
+0.07 MiB. At 10,000 neurons it also homes on the light, at about 15k steps/s
+(3.7× real time) and 8.24 MiB. A 300 s run at 1,000 neurons stays active and near
+the light (local ~16.5 Hz, inhibitory ~15.5 Hz, motor ~20–24 Hz) without silence
+or runaway; mean weight drift is about +9% after 300 s. The same 20 s walk works
+with `--no-plasticity`, so the basic sensorimotor loop does not depend on
+learning.
+
+### 19.8 Phase-3 limitations
+
+- Ground locomotion only: no flight, altitude, take-off, or landing.
+- The scene is a placeholder; there is no world, food, obstacle, or collision.
+- Vision is a two-channel intensity/asymmetry signal, not an image.
+- Odour is a single concentration, not a field or plume.
+- Touch is a proximity surface, not contact mechanics.
+- The lateralised visual pathway is hand-wired, not learned.
+- The motor readout averages pool rates; it has no muscle recruitment or
+  left/right gait dynamics.
+- The body is a point mass with drag, not articulated biomechanics.
+- No hunger, energy, rest, reward, or memory. These are phase 4/5.
+

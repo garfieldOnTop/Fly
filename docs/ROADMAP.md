@@ -67,21 +67,51 @@ Known phase-2 limitations:
   measured follow-up, not a solved problem.
 - No body, senses, reward, or behaviour exists yet.
 
-## Phase 3 — Organism
+## Phase 3 — Organism (complete)
 
-- Fly body state in 2D (position, heading, altitude/state, velocity).
-- Motor groups whose filtered activity maps to walking, flying, turning,
-  acceleration, landing, take-off, feeding, and resting.
-- Physical movement integrated from motor output, not animation scripts.
-- Vision, smell, and touch encoded as receptor currents or receptor neurons.
-- Sprite animation driven by body state (idle, walk, fly, feed, rest).
-- Tests for body physics and sensor encoding.
+Deliverables:
 
-Acceptance criteria:
+- [x] 2D body state (position, heading, forward speed, turn rate) with drag and
+      speed/turn limits.
+- [x] Nine-group organism circuit: left/right vision, odour, touch, local,
+      inhibitory, and forward/left/right motor pools.
+- [x] Physical movement integrated from filtered motor-neuron spikes, not
+      animation scripts.
+- [x] Vision, odour, and touch encoded as receptor currents from a placeholder
+      scene.
+- [x] Lateralised visual wiring so a light on one side biases a turn toward it
+      through the network.
+- [x] Closed-loop `fly-organism` demo with body trace, group activity, sensor and
+      motor means, connectivity, and an ASCII path plot.
+- [x] Tests for body physics, sensor encoding, motor filtering and decoding,
+      organism construction, determinism, motor-driven motion, and closed-loop
+      light steering.
+- [x] 100 / 1,000 / 10,000-neuron organism runs and a 300 s stability run.
+- [x] Documentation of scope, equations, tuning, and the deferred features.
 
+Acceptance evidence:
+
+- `cargo test` passes (66 tests: 53 unit + 13 integration).
+- `cargo clippy --all-targets -- -D warnings` is clean.
 - The fly moves only because motor neurons are active.
-- Changing sensory input changes behaviour through the network.
-- No `if food_nearby { walk_to_food() }` shortcuts.
+- Changing the scene (left vs right light) changes the turn direction through
+  the network; the closed-loop steering test pins this.
+- The 20 s walk works with STDP disabled, so it is not hidden learning.
+- 100 / 1,000 / 10,000 neurons all reach the light neighbourhood; 1,000 neurons
+  run at about 40–46× real time and stay stable for 300 s.
+- No `if light_nearby { turn_to_light() }` shortcut exists.
+
+Known phase-3 limitations:
+
+- Ground locomotion only; flying, altitude, take-off, and landing are TODO.
+- The scene is a placeholder: no world, food, obstacle, or collision.
+- Vision is two intensity channels, not an image; odour is one concentration;
+  touch is a proximity surface.
+- The lateralised visual pathway is hand-wired, not learned.
+- The body is a point mass with drag, not articulated biomechanics.
+- No hunger, energy, rest, reward, or memory yet.
+- The motor pools are fixed at three; flight/feeding/rest pools come later.
+- Sprite animation is phase 7.
 
 ## Phase 4 — Survival
 

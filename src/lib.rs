@@ -1,17 +1,20 @@
 //! # Desktop Fly
 //!
 //! A biologically inspired digital organism. This crate is being built in
-//! phases; **phase 1 is the neural substrate**:
+//! phases. Phases 1–2 provide the neural substrate; **phase 3 adds the body,
+//! receptors, and closed sensorimotor loop**:
 //!
 //! * leaky integrate-and-fire (LIF) neurons,
 //! * sparse, delay-aware synapses,
 //! * a structure-of-arrays (SoA) spiking network,
 //! * spike-timing-dependent plasticity (STDP),
-//! * a deterministic simulation loop and inspection tools.
+//! * a scalable receptor/local/inhibitory/motor circuit,
+//! * vision, odour, and touch receptor encoders,
+//! * filtered motor readout and 2D body physics.
 //!
-//! The neural engine has no dependency on rendering, Windows, or any other
-//! platform code. Higher layers (body, environment, desktop shell) are added in
-//! later phases and are intentionally absent here.
+//! The neural engine and body have no dependency on rendering, Windows, or any
+//! other platform code. The desktop shell, environment, and survival systems
+//! are added in later phases and are intentionally absent here.
 //!
 //! ## Scientific honesty
 //!
@@ -24,6 +27,7 @@
 //!
 //! ```text
 //! cargo run --release
+//! cargo run --release --bin fly-organism -- --duration 20
 //! cargo test
 //! cargo run --release --bin brain-bench -- --steps 500
 //! ```
@@ -31,11 +35,15 @@
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
+pub mod body;
 pub mod brain;
 pub mod circuit;
 pub mod monitoring;
+pub mod organism;
 pub mod rng;
+pub mod senses;
 
+pub use body::{wrap_angle, Body, BodyConfig, MotorDrive, MotorRates};
 pub use brain::learning::{LearningConfig, LearningStats};
 pub use brain::network::{GroupId, Network, NetworkError, RandomProjection, StepReport};
 pub use brain::neuron::{NeuronKind, NeuronParams};
@@ -48,4 +56,11 @@ pub use monitoring::{
     connectivity_summary, group_snapshots, weight_summary, ActivityTrace, ConnectivitySummary,
     GroupSnapshot, WeightSummary,
 };
+pub use organism::{
+    build_organism, decode_motor, MotorConfig, MotorGroups, MotorReadout, Organism, OrganismConfig,
+    OrganismDriveConfig, ReceptorGroups,
+};
 pub use rng::Rng;
+pub use senses::{
+    receptor_currents, sample_scene, ReceptorCurrents, SenseConfig, SensorFrame, SensoryScene,
+};
