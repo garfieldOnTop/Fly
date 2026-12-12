@@ -301,6 +301,7 @@ pub struct Network {
 
     learning: LearningConfig,
     learning_stats: LearningStats,
+    reward_trace: f32,
 
     last_spikes: Vec<u32>,
     time_ms: f64,
@@ -344,6 +345,7 @@ impl Network {
             delay_cursor: 0,
             learning: LearningConfig::default(),
             learning_stats: LearningStats::default(),
+            reward_trace: 0.0,
             last_spikes: Vec::new(),
             time_ms: 0.0,
             step_count: 0,
@@ -522,6 +524,7 @@ impl Network {
             self.integrate_neurons();
             self.i_ext.fill(0.0);
             self.decay_synaptic_currents();
+            self.decay_reward_trace();
             if self.learning.enabled {
                 self.apply_stdp();
             }
@@ -586,6 +589,15 @@ impl Network {
 
     fn apply_stdp(&mut self) {
         let stdp = self.learning.stdp;
+        let reward = if self.learning.reward.enabled {
+            self.reward_trace.max(0.0)
+        } else {
+            0.0
+        };
+        let ltp_scale = 1.0 + reward * self.learning.reward.ltp_gain;
+        let ltd_scale = 1.0 + reward * self.learning.reward.ltd_gain;
+        let rewarded = reward > 0.0;
+
         let pre_decay = decay_factor(self.dt_ms, stdp.tau_plus_ms);
         let post_decay = decay_factor(self.dt_ms, stdp.tau_minus_ms);
         for trace in &mut self.pre_trace {
@@ -603,6 +615,10 @@ impl Network {
         //     recently (post-before-pre),
         //   * a postsynaptic spike potentiates synapses whose source fired
         //     recently (pre-before-post).
+        //
+        // Reward scales the excitatory update magnitude. Inhibitory synapses
+        // keep the unmodulated rule so the excitation/inhibition balance stays
+        // stable while an association is being learned.
         for spike_index in 0..self.last_spikes.len() {
             let neuron = self.last_spikes[spike_index] as usize;
 
@@ -615,12 +631,19 @@ impl Network {
                 let kind = self.synapses[synapse_index].kind;
                 let limit = stdp.weight_limit(kind);
                 let old = self.synapses[synapse_index].weight;
-                let delta = stdp.ltd_decrement(self.post_trace[post], old, limit);
+                let mut delta = stdp.ltd_decrement(self.post_trace[post], old, limit);
+                let rewarded_update = rewarded && kind == SynapseKind::Excitatory;
+                if rewarded_update {
+                    delta *= ltd_scale;
+                }
                 if delta > 0.0 {
                     let raw = old - delta;
                     let new = stdp.clamp_weight(raw, limit);
                     self.synapses[synapse_index].weight = new;
                     self.learning_stats.depression_updates += 1;
+                    if rewarded_update {
+                        self.learning_stats.rewarded_updates += 1;
+                    }
                     if new != raw {
                         self.learning_stats.clamped_updates += 1;
                     }
@@ -636,12 +659,19 @@ impl Network {
                 let kind = self.synapses[synapse_index].kind;
                 let limit = stdp.weight_limit(kind);
                 let old = self.synapses[synapse_index].weight;
-                let delta = stdp.ltp_increment(self.pre_trace[pre], old, limit);
+                let mut delta = stdp.ltp_increment(self.pre_trace[pre], old, limit);
+                let rewarded_update = rewarded && kind == SynapseKind::Excitatory;
+                if rewarded_update {
+                    delta *= ltp_scale;
+                }
                 if delta > 0.0 {
                     let raw = old + delta;
                     let new = stdp.clamp_weight(raw, limit);
                     self.synapses[synapse_index].weight = new;
                     self.learning_stats.potentiation_updates += 1;
+                    if rewarded_update {
+                        self.learning_stats.rewarded_updates += 1;
+                    }
                     if new != raw {
                         self.learning_stats.clamped_updates += 1;
                     }
@@ -653,6 +683,18 @@ impl Network {
             let neuron = spike as usize;
             self.pre_trace[neuron] += 1.0;
             self.post_trace[neuron] += 1.0;
+        }
+    }
+
+    fn decay_reward_trace(&mut self) {
+        if !self.learning.reward.enabled {
+            self.reward_trace = 0.0;
+            return;
+        }
+        let decay = decay_factor(self.dt_ms, self.learning.reward.tau_ms);
+        self.reward_trace = (self.reward_trace * decay).clamp(0.0, self.learning.reward.max_trace);
+        if self.reward_trace < 1e-6 {
+            self.reward_trace = 0.0;
         }
     }
 
@@ -736,6 +778,46 @@ impl Network {
             .map_err(NetworkError::InvalidLearningParams)?;
         self.learning.stdp = params;
         Ok(())
+    }
+
+    /// Replace reward-modulation parameters after validating them.
+    pub fn set_reward_params(
+        &mut self,
+        params: super::learning::RewardConfig,
+    ) -> Result<(), NetworkError> {
+        params
+            .validate()
+            .map_err(NetworkError::InvalidLearningParams)?;
+        self.learning.reward = params;
+        self.reward_trace = self.reward_trace.min(params.max_trace).max(0.0);
+        Ok(())
+    }
+
+    /// Current reward-modulation parameters.
+    pub fn reward_config(&self) -> &super::learning::RewardConfig {
+        &self.learning.reward
+    }
+
+    /// Raise the global reward trace by `amount`, clamped to `max_trace`.
+    ///
+    /// Returns the new trace. A non-finite or non-positive amount is ignored.
+    /// The trace decays automatically on every simulation step.
+    pub fn apply_reward(&mut self, amount: f32) -> f32 {
+        if !self.learning.reward.enabled || !amount.is_finite() || amount <= 0.0 {
+            return self.reward_trace;
+        }
+        self.reward_trace = (self.reward_trace + amount).clamp(0.0, self.learning.reward.max_trace);
+        self.reward_trace
+    }
+
+    /// Current reward trace.
+    pub fn reward_trace(&self) -> f32 {
+        self.reward_trace
+    }
+
+    /// Clear the reward trace without touching weights.
+    pub fn clear_reward(&mut self) {
+        self.reward_trace = 0.0;
     }
 
     // ---------------------------------------------------------------------

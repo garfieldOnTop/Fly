@@ -17,7 +17,7 @@ pub mod neuron;
 pub mod plasticity;
 pub mod synapse;
 
-pub use learning::{LearningConfig, LearningStats};
+pub use learning::{LearningConfig, LearningStats, RewardConfig};
 pub use network::{GroupId, Network, NetworkError, RandomProjection, StepReport};
 pub use neuron::{NeuronKind, NeuronParams};
 pub use plasticity::StdpParams;

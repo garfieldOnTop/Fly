@@ -1,32 +1,35 @@
-# Architecture — Phases 1–4
+# Architecture — Phases 1–5
 
 This document explains what is implemented, why it is built this way, and where
 the model stops being biological. It is the engineering companion to the code.
 
 ## 1. Scope
 
-Phases 1–4 provide a headless spiking neural network, a reusable circuit, a
-closed sensorimotor organism, and slow survival physiology:
+Phases 1–5 provide a headless spiking neural network, a reusable circuit, a
+closed sensorimotor organism, slow survival physiology, and reduced learning and
+memory:
 
 - leaky integrate-and-fire (LIF) neurons,
 - delayed excitatory and inhibitory synapses,
 - sparse structure-of-arrays (SoA) storage,
 - pair-based STDP with soft bounds,
+- a reward trace that scales excitatory STDP,
 - a three-group circuit that scales from 100 to 10,000 neurons,
 - a nine-group organism with vision, odour, and touch receptors,
 - filtered motor readout and 2D body physics,
 - hunger, energy, feeding, rest, and metabolism as input-side modulation,
+- one remembered food position whose recall biases visual receptor input,
 - deterministic simulation, group-level inspection, and stability tooling.
 
-It does **not** contain a full world, distributed food, obstacles, reward
-learning, a renderer, a Windows overlay, persistence, or a dashboard. Those
-arrive in later phases. The neural engine, body, senses, and survival layer form
-a standalone library (`src/lib.rs`) with no platform code.
+It does **not** contain a full world, distributed food, obstacles, a renderer, a
+Windows overlay, persistence, or a dashboard. Those arrive in later phases. The
+neural engine, body, senses, survival layer, and memory form a standalone library
+(`src/lib.rs`) with no platform code.
 
 ## 2. Layering
 
 ```text
-binaries (main.rs, brain_bench.rs, stability.rs, organism.rs)
+binaries (main.rs, brain_bench.rs, stability.rs, organism.rs, conditioning.rs)
             │
             ▼
 organism (senses → spiking network → motor readout → body)
@@ -35,22 +38,24 @@ organism (senses → spiking network → motor readout → body)
    │  circuit (groups, wiring, drive)   monitoring (read-only snapshots)
    │        │
    │        ▼
-   │  brain::network  ── simulation loop, CSR, delays, STDP integration
+   │  brain::network  ── simulation loop, CSR, delays, STDP, reward trace
    │     │       │
    │     │       ├── brain::neuron     parameters, kinds
    │     │       ├── brain::synapse    packed connection records
    │     │       ├── brain::plasticity STDP math, soft bounds
-   │     │       └── brain::learning   config, counters
+   │     │       └── brain::learning   config, reward config, counters
    │     ▼
    │  rng (deterministic xorshift64*)
    ▼
 survival (hunger, energy, feeding, rest, metabolism)
+memory   (remembered food position, decay, consolidation, recall)
 ```
 
 The dependency direction is one-way. `network` knows about neurons, synapses,
-plasticity, and learning; `circuit` and `organism` drive the network; `body`,
-`senses`, and `survival` are small leaf models; `monitoring` only reads the
-network. None of them know about rendering or Windows.
+plasticity, learning, and the reward trace; `circuit`, `organism`, and `memory`
+drive the network; `body`, `senses`, `survival`, and `memory` are small leaf
+models; `monitoring` only reads the network. None of them know about rendering or
+Windows.
 
 ## 3. Units and conventions
 
@@ -211,9 +216,11 @@ density. CSR is the right representation.
    delay cursor.
 2. **Integrate** every neuron group with its own parameters; collect spikes.
 3. **Clear** one-step `i_ext`; **decay** `i_syn` by each group's `tau_syn`.
-4. **STDP** (if enabled): decay traces, apply updates using traces from previous
-   steps, then increment traces for the neurons that spiked this step.
-5. **Schedule** outgoing currents for each spike at its synapse delays.
+4. **Decay** the global reward trace (phase 5).
+5. **STDP** (if enabled): decay traces, apply updates using traces from previous
+   steps and the current reward trace, then increment traces for the neurons that
+   spiked this step.
+6. **Schedule** outgoing currents for each spike at its synapse delays.
 
 No allocation happens in this path. `last_spikes` is cleared and reused; the
 delay buffer and CSR tables are reused; all neuron state is pre-sized.
@@ -272,13 +279,46 @@ Ordering test coverage:
 - huge increments stay at the bound (`stdp_clamps_weights_at_the_upper_bound`);
 - disabling learning freezes weights (`disabling_learning_freezes_weights`).
 
-### 8.3 Limits
+### 8.3 Reward modulation
+
+Phase 5 adds one global scalar trace, not a per-synapse eligibility trace. The
+trace decays every simulation step:
+
+```text
+trace <- max(trace * exp(-dt / tau_reward), 0)   clamp to [0, max_trace]
+```
+
+`Network::apply_reward(amount)` raises it; food ingestion and rest call it. STDP
+scales **excitatory** updates only:
+
+```text
+LTP scale = 1 + ltp_gain * trace
+LTD scale = 1 + ltd_gain * trace
+```
+
+Inhibitory updates use the unmodulated rule, so the excitation/inhibition balance
+is not destabilised while an association forms. The rule is a reduced
+three-factor STDP: pre/post coincidence supplies the eligibility, the scalar
+trace supplies the third factor. It is not a dopamine model, a value function,
+or an actor-critic agent.
+
+As with ordinary STDP, the trace is applied during the step's update pass. A
+reward that arrives after the pairing can only scale later coincidences; the
+1,000 ms default time constant is chosen to bridge a few hundred milliseconds,
+not to credit an arbitrarily distant action. The conditioning demo uses a 20 ms
+trace and applies reward at the forward burst so the gate is close to the
+odour → forward pairing.
+
+### 8.4 Limits
 
 - One pair of time constants for all synapses.
-- No triplet STDP, reward modulation, eligibility traces, or homeostatic
-  scaling.
-- Inhibitory STDP is the same magnitude rule as excitatory STDP. This is a
-  simplification; phase 5 should consider inhibitory-specific rules.
+- No triplet STDP, per-synapse eligibility traces, or homeostatic scaling.
+- Reward is one scalar for the whole network; there is no spatial or pathway
+  specificity beyond which synapses happened to be updating while the trace was
+  high.
+- Inhibitory STDP is the same magnitude rule as excitatory STDP, and reward does
+  not scale it. This is a simplification; phase 5+ could add
+  inhibitory-specific rules.
 - Weight changes are applied once per simulation step, not at exact spike times.
 
 ## 9. Determinism and randomness
@@ -312,22 +352,27 @@ Groups and synapses are validated at construction, not at simulation time.
 
 ## 11. Testing strategy
 
-`cargo test` runs 80 tests:
+`cargo test` runs 95 tests:
 
-**Unit tests (65)** cover:
+**Unit tests (76)** cover:
 
 - neuron parameter validation and rheobase,
 - exact single-pulse PSP peak (including equal time constants),
 - synapse sign and validation,
 - STDP parameter validation, trace decay, soft-bound behaviour, weight limits,
-- learning counters,
+- learning and reward configuration validation, reward-trace clamping/decay, and
+  counters,
 - RNG determinism, ranges, and extremes,
 - circuit group proportions, in-degree scaling, determinism, and consistency,
 - body integration, drag, speed/turn limits, and angle wrapping,
 - sensor clamping, distance attenuation, eye asymmetry, and touch proximity,
 - motor filtering, pool normalisation, threshold decoding, and turn sign,
 - organism group coverage, determinism, receptor routing, motor-driven motion,
-  closed-loop light steering, and food-contact feeding,
+  closed-loop light steering, food-contact feeding, feeding reward, rest reward,
+  memory-biased vision and turning, and reward-strengthened odour → forward
+  weights,
+- spatial memory encoding, saturation, awake decay, sleep preservation,
+  lateralised recall, and the no-phantom-memory rule after sleep,
 - group snapshots, connectivity matrix, weight summary, and activity traces,
 - hunger and energy dynamics, rest hysteresis, digestion, gut capacity, feeding,
   survival modulation ranges, and food-patch validation.
@@ -335,7 +380,7 @@ Groups and synapses are validated at construction, not at simulation time.
 **Binary tests (2)** cover the live path renderer: grid shape, start/end
 markers, and optional scene bounds.
 
-**Integration tests (13)** use only the public API and specify behaviour:
+**Integration tests (17)** use only the public API and specify behaviour:
 
 - subthreshold integration,
 - spike reset and refractory blocking,
@@ -345,6 +390,10 @@ markers, and optional scene bounds.
 - STDP potentiation/depression order,
 - STDP upper bound,
 - disabling learning,
+- reward-amplified excitatory LTP against an unrewarded control,
+- inhibitory updates left unscaled by reward,
+- reward-trace clamping and decay,
+- invalid reward-parameter rejection,
 - CSR degrees,
 - reproducible random wiring,
 - invalid wiring rejection,
@@ -355,7 +404,7 @@ they are intentionally behavioural rather than implementation-coupled.
 
 ## 12. Performance decisions
 
-Current decisions (phases 1–4):
+Current decisions (phases 1–5):
 
 - **SoA + packed synapses + CSR.** Cache-friendly, no per-neuron allocation.
 - **Pre-allocated delay ring and spike buffer.** No step-time allocation.
@@ -363,9 +412,10 @@ Current decisions (phases 1–4):
   reference Ryzen 5 3400G, 10k neurons / 500k synapses with STDP run at about
   16k steps/s (0.062 ms/step), the 10k phase-2 circuit runs at about 9k steps/s,
   and the 10k organism runs at about 15k steps/s. All are above the real-time
-  requirement at `dt = 0.25 ms` (4,000 steps/s). The phase-4 survival update is a
-  few scalar operations per step and does not change these figures materially.
-  Rayon would add complexity without a demonstrated need yet.
+  requirement at `dt = 0.25 ms` (4,000 steps/s). The phase-4 survival update and
+  phase-5 reward/memory updates are a few scalar operations per step and do not
+  change these figures materially. Rayon would add complexity without a
+  demonstrated need yet.
 - **No GPU.** Rendering is not implemented; the neural engine is compute-light
   at this scale.
 - **`f32` state, `f64` time.** Voltages and weights do not need `f64`; absolute
@@ -382,8 +432,9 @@ close to being challenged (~13 MiB at 10k/500k).
 | Feature | Why it is absent now |
 | --- | --- |
 | Flying / altitude / landing | Ground locomotion only; flight physics and wings come later. |
-| Full sleep architecture / circadian rhythm | Phase 4 has a homeostatic rest state, not sleep staging. |
-| Reward / memory | Phase 5; STDP alone is not reward learning. |
+| Full sleep architecture / circadian rhythm | Phase 5 consolidates an existing memory during rest; it is not sleep staging. |
+| Full reinforcement learning / value function | Phase 5 has one reward scalar and reduced three-factor STDP, not an RL agent. |
+| Cognitive map / episode memory | Phase 5 stores one position plus strength; no map or replay. |
 | World, distributed food, obstacles, real light/odour fields | Phase 6; phase 4 has one placeholder food patch and scene. |
 | Overlay / click-through | Phase 7; Windows-specific code must stay outside the brain. |
 | Saves | Phase 7; versioned format and atomic writes are needed. |
@@ -399,12 +450,14 @@ close to being challenged (~13 MiB at 10k/500k).
 - **Motor decoding (phase 3):** phase 3 filters spikes from three motor pools
   and maps them to forward speed and turn rate. The mapping is physical, not an
   animation script; later phases can add flight, feeding, and rest pools.
-- **Motivation (phase 4, implemented):** hunger/energy modulate sensory gain and
-  background currents, not motor commands. Phase 5 can extend the same state to
-  reward-modulated plasticity; it still must not call `walk_to_food()`.
-- **Memory (phase 5):** reward-modulated STDP, eligibility traces, and a
-  spatial memory structure separate from the network. Keep it inside the
-  simulation, no LLM.
+- **Motivation and reward (phase 4/5, implemented):** hunger/energy modulate
+  sensory gain and background currents, not motor commands. Food and rest raise a
+  scalar reward trace that scales excitatory STDP; they still must not call
+  `walk_to_food()`.
+- **Memory (phase 5, implemented):** one remembered food position and its
+  strength bias visual receptor input. It is separate from the network, never
+  writes a motor command, and is not a cognitive map. Keep it inside the
+  simulation, with no LLM.
 - **Persistence (phase 7):** serialize weights, traces, membrane state, time,
   group definitions, and RNG state with a versioned format and atomic replace.
 - **Dashboard (phase 7/8):** read-only inspection that cannot stall the
@@ -476,6 +529,31 @@ A full hunger cycle from 0 to 1 takes roughly 80 s at rest and 55 s at full
 activity; a full energy reserve drains in roughly 300 s awake and refills in
 about 8 s of rest. These are demo timescales, not measured fly metabolism.
 
+### Reward modulation (phase 5)
+
+| Parameter | Value |
+| --- | --- |
+| `enabled` | true |
+| `tau_ms` | 1,000 ms |
+| `max_trace` | 1.0 |
+| `ltp_gain` | 2.0 |
+| `ltd_gain` | 0.5 |
+| `food_reward_per_unit` | 2.0 trace units per food unit |
+| `rest_reward_per_s` | 0.5 trace units per second |
+
+### Spatial memory (phase 5)
+
+| Parameter | Value |
+| --- | --- |
+| `enabled` | true |
+| `initial_strength` | 0.25 |
+| `learning_rate` | 0.15 per meal (also the position blend rate) |
+| `awake_decay_per_s` | 0.01 |
+| `sleep_consolidation_per_s` | 0.01 |
+| `max_strength` | 1.0 |
+| `recall_gain_mv` | 50 mV at full strength |
+| eye offset / spread | 0.45 rad / 0.8 rad |
+
 ## 16. Known limitations
 
 - Current-based synapses cannot model shunting inhibition or conductance
@@ -489,6 +567,21 @@ about 8 s of rest. These are demo timescales, not measured fly metabolism.
 - The 100-neuron circuit is a demonstration of the substrate, not a model of a
   fly brain.
 - No homeostatic scaling is implemented; long-run drift is measured, not solved.
+- Reward is one scalar trace, so credit assignment is coarse: any excitatory
+  synapse updating while the trace is high is affected, not only the synapses
+  responsible for the outcome.
+- The reward trace decays on simulation time. Because the demo's trials are short
+  in simulated milliseconds, a long `tau_ms` persists across many trials; the
+  conditioning demo uses a short trace to keep the gate local.
+- Spatial memory is one position and one strength. It cannot store several food
+  sites, an odour identity, or a route, and it does not model reconsolidation.
+- Memory recall is a visual current, so it can only bias behaviour through the
+  existing visual pathway. It cannot trigger a turn on its own.
+- Sleep consolidation is a scalar rule applied during the rest state; there is no
+  sleep staging, replay, or circadian control.
+- The conditioning demo's behavioural probe is noisy because the direct
+  odour → forward projection is sparse. The pathway-weight comparison is the
+  stronger measurement and is reported alongside it.
 
 These limitations are intentional at this stage. They should be addressed only
 when the relevant phase needs them, with tests and benchmarks.
@@ -903,7 +996,185 @@ These are single-seed demo measurements, not population statistics.
 - Feeding has no mouth, proboscis, or ingestion biomechanics.
 - No feeding motor pool or learned food-seeking; odour still only modulates
   forward drive.
-- Reward learning and food memory are phase 5.
+- Reward learning and food memory are added in phase 5.
 - Survival state is not saved yet; persistence is phase 7.
 - The timescales are chosen for a watchable demo, not measured fly metabolism.
+
+## 21. Phase 5 learning and memory
+
+### 21.1 Scope and the honesty rule
+
+Phase 5 adds a reduced reward signal and a reduced spatial memory. The rule is:
+
+- reward changes **plasticity**, not the motor command;
+- memory changes **visual receptor input**, not the motor command;
+- the network still decides what to spike, and the body still moves only from
+  decoded motor spikes.
+
+There is no reward-seeking script, no `walk_to_food()`, no value function, no
+dopamine model, no replay buffer, and no LLM. The implementation is intentionally
+small enough to test and to explain.
+
+### 21.2 Reward-modulated STDP
+
+`RewardConfig` lives in `brain::learning`. `Network` owns one `reward_trace` and
+decays it every step:
+
+```text
+trace <- clamp(trace * exp(-dt / tau_reward), 0, max_trace)
+```
+
+`apply_reward(amount)` raises the trace; non-finite or non-positive amounts are
+ignored, and the trace is clamped to `max_trace`. The organism calls it for:
+
+```text
+food:  food_reward_per_unit * accepted_food_units
+rest:  rest_reward_per_s * dt
+```
+
+During STDP, excitatory updates use
+
+```text
+LTP delta <- delta * (1 + ltp_gain * trace)
+LTD delta <- delta * (1 + ltd_gain * trace)
+```
+
+Inhibitory updates are unchanged. The soft bounds still apply after scaling, so
+the weight stays in `[0, w_max]`. `LearningStats::rewarded_updates` counts
+excitatory updates made while the trace was positive, which makes the effect
+observable without claiming that each update was "the" rewarded one.
+
+This is a three-factor rule in the reduced sense: the pre/post pair supplies
+timing, and the scalar trace supplies a global neuromodulatory gate. It is not a
+synaptic eligibility trace and it cannot assign credit to one pathway in
+isolation.
+
+### 21.3 Spatial memory
+
+`memory::SpatialMemoryState` stores one `position` and one `strength`. Feeding
+calls `remember(food_position)`:
+
+```text
+first encoding: position <- food, strength <- max(initial_strength, learning_rate)
+later encoding: position <- (1 - a) * position + a * food
+                strength <- min(strength + learning_rate, max_strength)
+```
+
+with `a = learning_rate` clamped to `[0, 1]`. The estimate therefore moves
+toward repeated sightings instead of jumping to the latest one.
+
+Maintenance is a scalar rule:
+
+```text
+awake: strength <- clamp(strength - awake_decay_per_s * dt, 0, max_strength)
+rest:  strength <- clamp(strength + sleep_consolidation_per_s * dt, 0, max_strength)
+```
+
+Sleep consolidates only an existing memory. If strength is zero, it stays zero;
+sleep cannot invent a memory at the origin. This was a real bug caught by a
+180 s no-food run before the fix, and the test
+`memory_fades_completely_and_can_be_forgotten` pins the corrected behaviour.
+
+Recall converts the remembered bearing into two visual currents:
+
+```text
+bearing  = atan2(remembered_y - y, remembered_x - x)
+relative = wrap(bearing - heading)
+gain     = recall_gain_mv * strength
+I_left   = gain * exp(-(wrap(relative - eye_offset))^2 / (2 * spread^2))
+I_right  = gain * exp(-(wrap(relative + eye_offset))^2 / (2 * spread^2))
+```
+
+The currents are added to the left and right visual receptor pools after the
+scene currents. The network is free to ignore them; memory does not set a motor
+rate or a body velocity. With the default 50 mV gain at full strength, a
+straight-ahead memory injects about 43 mV into each pool, enough to make the
+visual neurons spike at 1,000 neurons. The value is a tuning choice, not a
+biological measurement.
+
+### 21.4 Organism step order
+
+`Organism::step` now runs:
+
+1. derive survival modulation from the current state,
+2. sample the scene at the body pose,
+3. apply survival gain to the sensor frame,
+4. inject scene receptor currents,
+5. add remembered-food currents to the visual pools,
+6. add gain-scaled tonic and ambient drive,
+7. step the spiking network (which also decays the reward trace and applies
+   reward-scaled STDP),
+8. filter motor spikes and decode forward/turn drive,
+9. integrate the body,
+10. consume food if in contact; a meal raises reward and encodes memory,
+11. update hunger, energy, gut, and rest,
+12. add the rest reward if resting,
+13. decay or consolidate memory according to the rest state.
+
+The order keeps every phase input-side. The only new coupling to movement is
+indirect: a meal requires contact, and contact requires the network to have
+driven the body there.
+
+### 21.5 Odour-conditioning demo
+
+`fly-conditioning` builds two organisms from the same seed and wiring. Both get
+the same pairing:
+
+```text
+odour pulse (train_steps) -> forward-motor burst (train_steps)
+```
+
+Only the rewarded run receives `apply_reward(1.0)` at the forward burst. The
+reward trace is 20 ms in this demo so it gates that burst and has decayed before
+the next trial. Before and after every trial, a probe measures the mean forward
+rate during odour-only stimulation with learning disabled.
+
+This is a reduced paradigm: it tests whether reward changes the odour → forward
+pathway, not whether the fly understands food. The probe is noisy because the
+direct projection is only 40 synapses at 1,000 neurons; the direct weight is
+reported as the stronger measurement.
+
+Representative output (1,000 neurons, 8 trials, seed 42):
+
+| Metric | Rewarded | Control |
+| --- | --- | --- |
+| Initial odour response | 6.421 Hz | 6.421 Hz |
+| Final odour response | 103.981 Hz | 100.182 Hz |
+| Direct odour → forward weight | 13.159 mV | 11.768 mV |
+| Rewarded updates | 18,731 | 0 |
+
+Both runs adapt across trials through ordinary STDP; the rewarded run is
+consistently a little ahead in the late trials and its direct pathway is about
+12% stronger.
+
+### 21.6 Measured behaviour
+
+Representative 1,000-neuron, seed 42 `fly-organism` runs:
+
+| Run | Result |
+| --- | --- |
+| 20 s, default | no food reached, reward trace 0, memory none, 137k steps/s (34× real time) |
+| 60 s, `--food-at-light` | 12.03 units eaten, memory `(250, 180)` strength 0.93, recall L 13.23 / R 1.18 mV, 19.2M rewarded updates, 143k steps/s (36×) |
+| 180 s, `--no-food` | rest 24 s, no phantom memory after the fix, 12.1M rewarded updates (rest), 148k steps/s (37×) |
+| 60 s, `--food-at-light --no-reward` | 11.73 units eaten, reward trace 0, 0 rewarded updates, memory still forms (strength 0.99) |
+| 60 s, `--food-at-light --no-memory` | 10.70 units eaten, reward trace 0.407, 16.2M rewarded updates, memory none |
+
+The large rewarded-update counts come from the default 1,000 ms reward trace:
+once food is found, the trace stays positive across many steps, so many
+excitatory updates are counted as rewarded. That is expected for a global gate,
+and it is one reason the conditioning demo uses a short trace.
+
+### 21.7 Phase-5 limitations
+
+- One global reward scalar; no pathway-specific credit assignment.
+- Reward is raised by food and rest only; no pain, water, or social signals.
+- Spatial memory holds one food position and one strength; no map, multiple
+  sites, odour identity, route, or episode.
+- Recall is a visual current; it cannot drive a turn without the visual pathway.
+- Sleep consolidation is a scalar maintenance rule, not sleep staging or replay.
+- The conditioning probe is noisy and the direct pathway is sparse. Tests and the
+  pathway-weight report carry the stronger evidence.
+- Reward, memory, and their traces are not saved yet; persistence is phase 7.
+- The timescales and gains are demo tuning choices, not measurements from
+  *Drosophila*.
 

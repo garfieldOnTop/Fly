@@ -19,8 +19,11 @@
 use std::ops::Range;
 
 use crate::body::{Body, BodyConfig, MotorDrive, MotorRates};
-use crate::brain::{GroupId, Network, NetworkError, NeuronKind, NeuronParams, RandomProjection};
+use crate::brain::{
+    GroupId, Network, NetworkError, NeuronKind, NeuronParams, RandomProjection, RewardConfig,
+};
 use crate::circuit::ProjectionReport;
+use crate::memory::{MemoryRecall, SpatialMemoryConfig, SpatialMemoryState};
 use crate::rng::Rng;
 use crate::senses::{
     receptor_currents, sample_scene, ReceptorCurrents, SenseConfig, SensorFrame, SensoryScene,
@@ -147,6 +150,10 @@ pub struct OrganismConfig {
     pub drive: OrganismDriveConfig,
     /// Slow survival physiology.
     pub survival: SurvivalConfig,
+    /// Reward modulation of plasticity.
+    pub reward: RewardConfig,
+    /// Spatial food memory.
+    pub memory: SpatialMemoryConfig,
     /// Placeholder food source.
     pub food: FoodPatch,
     /// Placeholder sensory scene.
@@ -167,6 +174,8 @@ impl OrganismConfig {
             motor: MotorConfig::default(),
             drive: OrganismDriveConfig::default(),
             survival: SurvivalConfig::default(),
+            reward: RewardConfig::default(),
+            memory: SpatialMemoryConfig::default(),
             food: FoodPatch::new(scene.odour, 12.0, 24.0, 0.5),
             scene,
         }
@@ -192,6 +201,12 @@ impl OrganismConfig {
             .validate()
             .map_err(NetworkError::InvalidProjection)?;
         self.survival
+            .validate()
+            .map_err(NetworkError::InvalidProjection)?;
+        self.reward
+            .validate()
+            .map_err(NetworkError::InvalidProjection)?;
+        self.memory
             .validate()
             .map_err(NetworkError::InvalidProjection)?;
         self.food
@@ -352,12 +367,18 @@ pub struct Organism {
     pub last_currents: ReceptorCurrents,
     /// Slow survival state.
     pub survival: SurvivalState,
+    /// Remembered food location.
+    pub memory: SpatialMemoryState,
     /// Placeholder food source.
     pub food: FoodPatch,
     /// Input-side modulation derived from survival state for this step.
     pub last_modulation: SurvivalModulation,
+    /// Memory recall currents added during the most recent step.
+    pub last_memory_recall: MemoryRecall,
     /// Food ingested during the most recent step, in food units.
     pub last_food_consumed: f32,
+    /// Reward applied during the most recent step.
+    pub last_reward: f32,
     background_draws: usize,
 }
 
@@ -399,20 +420,45 @@ impl Organism {
         Ok(())
     }
 
+    /// Add remembered-food currents to the visual receptor pools.
+    ///
+    /// Recall is a sensory input: it biases what the eyes report, and the
+    /// network still decides what to do. This runs after the scene receptors so
+    /// the two inputs add.
+    pub fn apply_memory_recall(&mut self) -> Result<(), NetworkError> {
+        let recall = self.memory.recall(self.body.position(), self.body.heading);
+        self.last_memory_recall = recall;
+        if recall.left_mv > 0.0 {
+            for neuron in self.receptors.vision_left_range.clone() {
+                self.network.add_external_current(neuron, recall.left_mv)?;
+            }
+        }
+        if recall.right_mv > 0.0 {
+            for neuron in self.receptors.vision_right_range.clone() {
+                self.network.add_external_current(neuron, recall.right_mv)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Advance the closed loop by one simulation step.
     ///
     /// Survival state sets input-side gains, the scene is sampled from the
-    /// current body pose, and the network steps. Motor spikes from this step are
-    /// filtered, decoded, and integrated into the body. Feeding happens on
-    /// contact with the placeholder food patch; hunger, energy, and rest then
-    /// update from this step's activity.
+    /// current body pose, memory recall biases the visual pools, and the network
+    /// steps. Motor spikes from this step are filtered, decoded, and integrated
+    /// into the body. Feeding happens on contact with the placeholder food
+    /// patch and raises the reward trace; resting also raises it. Hunger, energy,
+    /// and rest then update from this step's activity, and memory decays or
+    /// consolidates depending on whether the fly is resting.
     pub fn step(&mut self, rng: &mut Rng) -> Result<(), NetworkError> {
         let modulation = self.survival.modulation();
         self.last_modulation = modulation;
+        self.last_reward = 0.0;
 
         let frame = sample_scene(&self.scene, self.body.position(), self.body.heading);
         self.last_frame = frame;
         self.apply_senses(&modulation.apply(frame))?;
+        self.apply_memory_recall()?;
         self.apply_background(rng, modulation.background_gain)?;
 
         self.network.step();
@@ -427,12 +473,22 @@ impl Organism {
         let dt_s = dt_ms / 1000.0;
         self.try_feed(dt_s);
         self.survival.update(dt_s, body_activity(&self.body));
+
+        if self.survival.resting {
+            let reward = self.config.reward.rest_reward_per_s * dt_s;
+            if reward > 0.0 {
+                self.network.apply_reward(reward);
+                self.last_reward += reward;
+            }
+        }
+        self.memory.update(dt_s, self.survival.resting);
         Ok(())
     }
 
     /// Eat from the placeholder food patch if the body is inside its radius.
     ///
-    /// Returns the amount ingested this call, in food units.
+    /// Feeding also raises the reward trace and encodes the food position into
+    /// spatial memory. Returns the amount ingested this call, in food units.
     pub fn try_feed(&mut self, dt_s: f32) -> f32 {
         self.last_food_consumed = 0.0;
         if !self.food.is_available() || !dt_s.is_finite() || dt_s <= 0.0 {
@@ -447,6 +503,14 @@ impl Organism {
         let accepted = self.survival.feed(offered);
         self.food.amount -= accepted;
         self.last_food_consumed = accepted;
+        if accepted > 0.0 {
+            let reward = self.config.reward.food_reward_per_unit * accepted;
+            if reward > 0.0 {
+                self.network.apply_reward(reward);
+                self.last_reward += reward;
+            }
+            self.memory.remember(self.food.position);
+        }
         accepted
     }
 
@@ -536,6 +600,7 @@ pub fn build_organism(config: &OrganismConfig) -> Result<Organism, NetworkError>
 
     let mut network = Network::new(config.dt_ms, 64)?;
     network.set_learning_enabled(config.plasticity);
+    network.set_reward_params(config.reward)?;
 
     let excitatory = NeuronParams::default();
     let inhibitory = NeuronParams::fast_inhibitory();
@@ -849,6 +914,7 @@ pub fn build_organism(config: &OrganismConfig) -> Result<Organism, NetworkError>
     let last_frame = sample_scene(&config.scene, body.position(), body.heading);
     let survival = SurvivalState::new(config.survival);
     let last_modulation = survival.modulation();
+    let memory = SpatialMemoryState::new(config.memory);
 
     Ok(Organism {
         network,
@@ -880,9 +946,12 @@ pub fn build_organism(config: &OrganismConfig) -> Result<Organism, NetworkError>
         last_drive: MotorDrive::default(),
         last_currents: ReceptorCurrents::default(),
         survival,
+        memory,
         food: config.food,
         last_modulation,
+        last_memory_recall: MemoryRecall::default(),
         last_food_consumed: 0.0,
+        last_reward: 0.0,
         background_draws,
     })
 }
@@ -1124,6 +1193,179 @@ mod tests {
         let left = organism.food.amount;
         assert_eq!(organism.try_feed(0.1), 0.0);
         assert_eq!(organism.food.amount, left);
+    }
+
+    #[test]
+    fn feeding_raises_reward_and_records_food_memory() {
+        let mut organism = build_organism(&OrganismConfig::new(100)).unwrap();
+        let patch = organism.food;
+        organism.body.x = patch.position[0];
+        organism.body.y = patch.position[1];
+
+        let trace_before = organism.network.reward_trace();
+        let eaten = organism.try_feed(0.1);
+        assert!(eaten > 0.0);
+        assert!(organism.network.reward_trace() > trace_before);
+        assert!(organism.last_reward > 0.0);
+
+        let remembered = organism
+            .memory
+            .position()
+            .expect("food should be remembered");
+        assert!((remembered[0] - patch.position[0]).abs() < 1e-6);
+        assert!((remembered[1] - patch.position[1]).abs() < 1e-6);
+        assert!(organism.memory.strength() > 0.0);
+    }
+
+    #[test]
+    fn resting_raises_reward() {
+        let mut organism = build_organism(&OrganismConfig::new(100)).unwrap();
+        // Keep the fly away from food and put it below the rest-exit threshold
+        // so the step stays in the rest state.
+        organism.body.x = 10_000.0;
+        organism.body.y = 10_000.0;
+        organism.survival.energy = organism.survival.config().rest_enter_energy + 0.01;
+        organism.survival.resting = true;
+
+        let trace_before = organism.network.reward_trace();
+        let mut rng = Rng::new(3);
+        organism.step(&mut rng).unwrap();
+
+        assert!(organism.survival.resting);
+        assert!(organism.network.reward_trace() > trace_before);
+        assert!(organism.last_reward > 0.0);
+    }
+
+    #[test]
+    fn remembered_food_biases_visual_input_and_turning() {
+        let steering = |memory_at: [f64; 2]| {
+            let mut config = OrganismConfig::new(1_000);
+            config.plasticity = false;
+            config.food.amount = 0.0;
+            config.memory.enabled = true;
+            config.scene = SensoryScene {
+                light: [0.0, 0.0],
+                light_intensity: 0.0,
+                odour: [0.0, 0.0],
+                odour_intensity: 0.0,
+                touch_x: 1.0e9,
+                touch_range: 0.0,
+            };
+            let mut organism = build_organism(&config).unwrap();
+            for _ in 0..20 {
+                organism.memory.remember(memory_at);
+            }
+            organism.apply_memory_recall().unwrap();
+
+            let left = organism
+                .network
+                .external_current(organism.receptors.vision_left_range.start)
+                .unwrap();
+            let right = organism
+                .network
+                .external_current(organism.receptors.vision_right_range.start)
+                .unwrap();
+
+            let mut rng = Rng::new(7);
+            let mut turn = 0.0f64;
+            for _ in 0..400 {
+                organism.step(&mut rng).unwrap();
+                turn += f64::from(organism.last_drive.turn_hz);
+            }
+            (left - right, turn)
+        };
+
+        let (left_bias, left_turn) = steering([0.0, 300.0]);
+        let (right_bias, right_turn) = steering([0.0, -300.0]);
+        assert!(left_bias > 0.0, "left memory should excite the left eye");
+        assert!(right_bias < 0.0, "right memory should excite the right eye");
+        assert!(
+            left_turn > 0.0,
+            "left memory should produce a left turn, got {left_turn}"
+        );
+        assert!(
+            right_turn < 0.0,
+            "right memory should produce a right turn, got {right_turn}"
+        );
+    }
+
+    #[test]
+    fn reward_training_strengthens_the_odour_to_forward_pathway() {
+        let mean_pathway_weight = |rewarded: bool| {
+            let mut config = OrganismConfig::new(1_000);
+            config.plasticity = true;
+            config.food.amount = 0.0;
+            config.memory.enabled = false;
+            config.reward.ltp_gain = 8.0;
+            config.reward.ltd_gain = 0.0;
+            // Remove the scene so only the injected pairing drives the pools.
+            config.scene = SensoryScene {
+                light: [0.0, 0.0],
+                light_intensity: 0.0,
+                odour: [0.0, 0.0],
+                odour_intensity: 0.0,
+                touch_x: 1.0e9,
+                touch_range: 0.0,
+            };
+            let mut organism = build_organism(&config).unwrap();
+            let odour = organism.receptors.odour_range.clone();
+            let forward = organism.motors.forward_range.clone();
+            let mut rng = Rng::new(5);
+
+            if rewarded {
+                organism.network.apply_reward(1.0);
+            }
+            // Paired trials: odour first, then the forward motor pool. Only the
+            // reward trace differs between the two runs.
+            for _ in 0..6 {
+                for _ in 0..20 {
+                    for neuron in odour.clone() {
+                        organism
+                            .network
+                            .add_external_current(neuron, 300.0)
+                            .unwrap();
+                    }
+                    organism.step(&mut rng).unwrap();
+                }
+                for _ in 0..20 {
+                    for neuron in forward.clone() {
+                        organism
+                            .network
+                            .add_external_current(neuron, 300.0)
+                            .unwrap();
+                    }
+                    organism.step(&mut rng).unwrap();
+                }
+                if rewarded {
+                    organism.network.apply_reward(1.0);
+                }
+            }
+
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for synapse in organism.network.synapses() {
+                if odour.contains(&(synapse.pre as usize))
+                    && forward.contains(&(synapse.post as usize))
+                {
+                    sum += f64::from(synapse.weight);
+                    count += 1;
+                }
+            }
+            assert!(count > 0, "the odour -> forward pathway should exist");
+            (
+                sum / count as f64,
+                organism.network.learning_stats().rewarded_updates,
+            )
+        };
+
+        let (control, control_rewarded) = mean_pathway_weight(false);
+        let (rewarded, rewarded_updates) = mean_pathway_weight(true);
+        assert_eq!(control_rewarded, 0);
+        assert!(rewarded_updates > 0);
+        assert!(
+            rewarded > control + 0.5,
+            "reward pairing should strengthen odour -> forward more: control {control:.3}, rewarded {rewarded:.3}"
+        );
     }
 
     #[test]

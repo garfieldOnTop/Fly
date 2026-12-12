@@ -28,6 +28,10 @@ path = "src/bin/stability.rs"
 name = "fly-organism"
 path = "src/bin/organism.rs"
 
+[[bin]]
+name = "fly-conditioning"
+path = "src/bin/conditioning.rs"
+
 [dependencies]
 
 [profile.release]

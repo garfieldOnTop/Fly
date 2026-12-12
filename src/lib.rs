@@ -2,21 +2,23 @@
 //!
 //! A biologically inspired digital organism. This crate is being built in
 //! phases. Phases 1–2 provide the neural substrate; phase 3 adds the body,
-//! receptors, and closed sensorimotor loop; **phase 4 adds slow survival
-//! physiology**:
+//! receptors, and closed sensorimotor loop; phase 4 adds slow survival
+//! physiology; **phase 5 adds reward-modulated plasticity and food memory**:
 //!
 //! * leaky integrate-and-fire (LIF) neurons,
 //! * sparse, delay-aware synapses,
 //! * a structure-of-arrays (SoA) spiking network,
 //! * spike-timing-dependent plasticity (STDP),
+//! * reward-modulated excitatory STDP driven by food and rest,
 //! * a scalable receptor/local/inhibitory/motor circuit,
 //! * vision, odour, and touch receptor encoders,
 //! * filtered motor readout and 2D body physics,
-//! * hunger, energy, feeding, rest, and metabolism as input-side modulation.
+//! * hunger, energy, feeding, rest, and metabolism as input-side modulation,
+//! * a remembered food location that biases visual receptor input.
 //!
-//! The neural engine, body, and survival layer have no dependency on rendering,
-//! Windows, or any other platform code. The desktop shell, world, and learning
-//! systems are added in later phases and are intentionally absent here.
+//! The neural engine, body, survival layer, and memory have no dependency on
+//! rendering, Windows, or any other platform code. The desktop shell and full
+//! world are added in later phases and are intentionally absent here.
 //!
 //! ## Scientific honesty
 //!
@@ -30,6 +32,7 @@
 //! ```text
 //! cargo run --release
 //! cargo run --release --bin fly-organism -- --duration 20
+//! cargo run --release --bin fly-conditioning
 //! cargo test
 //! cargo run --release --bin brain-bench -- --steps 500
 //! ```
@@ -40,6 +43,7 @@
 pub mod body;
 pub mod brain;
 pub mod circuit;
+pub mod memory;
 pub mod monitoring;
 pub mod organism;
 pub mod rng;
@@ -47,7 +51,7 @@ pub mod senses;
 pub mod survival;
 
 pub use body::{wrap_angle, Body, BodyConfig, MotorDrive, MotorRates};
-pub use brain::learning::{LearningConfig, LearningStats};
+pub use brain::learning::{LearningConfig, LearningStats, RewardConfig};
 pub use brain::network::{GroupId, Network, NetworkError, RandomProjection, StepReport};
 pub use brain::neuron::{NeuronKind, NeuronParams};
 pub use brain::plasticity::StdpParams;
@@ -55,6 +59,7 @@ pub use brain::synapse::{Synapse, SynapseKind};
 pub use circuit::{
     build_circuit, Circuit, CircuitConfig, CircuitGroups, DriveConfig, ProjectionReport,
 };
+pub use memory::{MemoryRecall, SpatialMemoryConfig, SpatialMemoryState};
 pub use monitoring::{
     connectivity_summary, group_snapshots, weight_summary, ActivityTrace, ConnectivitySummary,
     GroupSnapshot, WeightSummary,

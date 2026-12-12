@@ -1,10 +1,11 @@
-//! Closed sensorimotor demo with survival physiology.
+//! Closed sensorimotor demo with survival, reward learning, and memory.
 //!
 //! The fly samples a small sensory scene, injects receptor currents into its
 //! spiking network, filters motor spikes into rates, and moves a 2D body. Hunger,
-//! energy, feeding, and rest modulate receptor gain and background drive. No
-//! movement is scripted. This binary is headless; the desktop overlay is a later
-//! phase.
+//! energy, feeding, and rest modulate receptor gain and background drive; food
+//! and rest raise a reward trace that scales excitatory STDP; feeding encodes the
+//! food location into a spatial memory that biases visual input. No movement is
+//! scripted. This binary is headless; the desktop overlay is a later phase.
 
 use std::error::Error;
 use std::io::{IsTerminal, Write};
@@ -28,6 +29,8 @@ struct DemoConfig {
     speed: Option<f64>,
     food_amount: f32,
     food_at_light: bool,
+    reward: bool,
+    memory: bool,
 }
 
 impl Default for DemoConfig {
@@ -43,6 +46,8 @@ impl Default for DemoConfig {
             speed: None,
             food_amount: 12.0,
             food_at_light: false,
+            reward: true,
+            memory: true,
         }
     }
 }
@@ -68,6 +73,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     organism_config.seed = config.seed;
     organism_config.plasticity = config.plasticity;
     organism_config.food.amount = config.food_amount;
+    organism_config.reward.enabled = config.reward;
+    organism_config.memory.enabled = config.memory;
     if config.food_at_light {
         organism_config.food.position = organism_config.scene.light;
     }
@@ -194,6 +201,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!();
     print_survival(&organism);
     println!();
+    print_learning(&organism);
+    println!();
     print_group_stats(&organism, config.duration_s);
     println!();
     print_sensor_motor_summary(&sensor_totals, &motor_totals, samples);
@@ -213,7 +222,7 @@ fn print_intro(
     scene: &SensoryScene,
     initial_weights: &desktop_fly::monitoring::WeightSummary,
 ) {
-    println!("Desktop Fly — phase 4 organism");
+    println!("Desktop Fly — phase 5 organism");
     println!("=============================");
     println!(
         "{} neurons | {:.2} s | dt {:.3} ms | seed {} | plasticity {}\n",
@@ -233,6 +242,8 @@ fn print_intro(
     print_scene(scene);
     println!();
     print_survival_setup(organism);
+    println!();
+    print_learning_setup(organism);
     println!();
 }
 
@@ -294,6 +305,56 @@ fn print_survival(organism: &Organism) {
     );
 }
 
+fn print_learning_setup(organism: &Organism) {
+    let reward = &organism.config.reward;
+    let memory = &organism.config.memory;
+    println!("learning and memory");
+    println!(
+        "  reward {} | trace tau {:.0} ms | LTP x{:.1} | LTD x{:.1} | food {:.2}/unit | rest {:.2}/s",
+        if reward.enabled { "on" } else { "off" },
+        reward.tau_ms,
+        reward.ltp_gain,
+        reward.ltd_gain,
+        reward.food_reward_per_unit,
+        reward.rest_reward_per_s
+    );
+    println!(
+        "  spatial memory {} | recall {:.1} mV at full strength | awake decay {:.3}/s | sleep consolidation {:.3}/s",
+        if memory.enabled { "on" } else { "off" },
+        memory.recall_gain_mv,
+        memory.awake_decay_per_s,
+        memory.sleep_consolidation_per_s
+    );
+}
+
+fn print_learning(organism: &Organism) {
+    let stats = organism.network.learning_stats();
+    let recall = organism.last_memory_recall;
+    let position = organism.memory.position();
+    println!("learning and memory");
+    println!("--------------------");
+    println!(
+        "reward trace {:.3} | last reward {:.4} | rewarded updates {} | LTP {} | LTD {} | clamped {}",
+        organism.network.reward_trace(),
+        organism.last_reward,
+        stats.rewarded_updates,
+        stats.potentiation_updates,
+        stats.depression_updates,
+        stats.clamped_updates
+    );
+    match position {
+        Some(position) => println!(
+            "food memory ({:.1},{:.1}) | strength {:.2} | recall L {:.2} R {:.2} mV",
+            position[0],
+            position[1],
+            organism.memory.strength(),
+            recall.left_mv,
+            recall.right_mv
+        ),
+        None => println!("food memory none | strength 0.00 | recall L 0.00 R 0.00 mV"),
+    }
+}
+
 fn parse_args() -> Result<Option<DemoConfig>, Box<dyn Error>> {
     let mut config = DemoConfig::default();
     let mut args = std::env::args().skip(1);
@@ -347,6 +408,8 @@ fn parse_args() -> Result<Option<DemoConfig>, Box<dyn Error>> {
             }
             "--no-food" => config.food_amount = 0.0,
             "--food-at-light" => config.food_at_light = true,
+            "--no-reward" => config.reward = false,
+            "--no-memory" => config.memory = false,
             other => return Err(format!("unknown argument '{other}' (try --help)").into()),
         }
     }
@@ -355,7 +418,7 @@ fn parse_args() -> Result<Option<DemoConfig>, Box<dyn Error>> {
 
 fn print_help() {
     println!(concat!(
-        "Desktop Fly — phase 4 organism demo\n",
+        "Desktop Fly — phase 5 organism demo\n",
         "\n",
         "Usage: fly-organism [OPTIONS]\n",
         "\n",
@@ -365,6 +428,8 @@ fn print_help() {
         "  --dt <MS>            simulation timestep (default 0.25)\n",
         "  --seed <INTEGER>     deterministic RNG seed (default 42)\n",
         "  --no-plasticity      freeze STDP weights\n",
+        "  --no-reward          disable reward modulation of STDP\n",
+        "  --no-memory          disable spatial food memory\n",
         "  --live               force the live terminal dashboard\n",
         "  --no-live            plain scrolling output (default when piped)\n",
         "  --speed <X>          live speed in simulated seconds per wall second;\n",
@@ -381,7 +446,9 @@ fn print_help() {
         "\n",
         "Sensors are synthetic receptor currents. Movement comes only from\n",
         "filtered motor-neuron activity; no path is scripted. Hunger and energy\n",
-        "change receptor gain and background drive; they do not set motor rates."
+        "change receptor gain and background drive; food and rest raise a reward\n",
+        "trace that scales excitatory STDP; food location is stored in a memory\n",
+        "that biases visual input. None of these set motor rates directly."
     ));
 }
 
@@ -511,6 +578,21 @@ impl LiveView {
                     "awake"
                 },
                 organism.food.amount
+            ),
+        );
+        push_live_line(
+            &mut out,
+            &format!(
+                "reward {:.2} | updates {} | memory {:.2} at {} | recall L {:.1} R {:.1}",
+                organism.network.reward_trace(),
+                organism.network.learning_stats().rewarded_updates,
+                organism.memory.strength(),
+                match organism.memory.position() {
+                    Some(position) => format!("({:.0},{:.0})", position[0], position[1]),
+                    None => "none".to_string(),
+                },
+                organism.last_memory_recall.left_mv,
+                organism.last_memory_recall.right_mv
             ),
         );
         push_live_line(
@@ -741,9 +823,12 @@ fn print_note(
     println!("• Movement is integrated from filtered motor-neuron spikes only.");
     println!("• Sensors are synthetic receptor currents, not real vision or olfaction.");
     println!(
-        "• The scene is a placeholder; food, obstacles, learning, and survival are later phases."
+        "• The scene is a placeholder; the full world, obstacles, and desktop shell are later phases."
     );
-    println!("• Ground walking and turning are implemented; flying, feeding, and rest are TODO.");
+    println!(
+        "• Reward scales excitatory STDP; memory biases visual input. Neither writes a motor command."
+    );
+    println!("• Flying, articulated biomechanics, and sleep staging are TODO.");
 }
 
 struct PathView {

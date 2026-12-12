@@ -154,14 +154,64 @@ Known phase-4 limitations:
 - No feeding motor pool, mouth biomechanics, or learned food-seeking.
 - Reward learning and food memory are phase 5; persistence is phase 7.
 
-## Phase 5 — Learning and memory
+## Phase 5 — Learning and memory (complete)
 
-- Reward signal from food/rest that modulates plasticity.
-- Spatial memory and food-location memory.
-- Associative learning (for example odour → food).
-- Behavioural adaptation measured across trials.
-- Memory persists across sleep.
-- Tests demonstrating learning beyond random drift.
+Deliverables:
+
+- [x] Reward signal from food and rest that raises a decaying scalar trace.
+- [x] Reward-modulated STDP: the trace scales excitatory potentiation and
+      depression; inhibitory updates stay unmodulated.
+- [x] Spatial/food-location memory that stores one position and a scalar
+      strength.
+- [x] Associative learning demonstrated by pairing an odour pulse with a
+      forward-motor burst; reward strengthens the odour → forward pathway.
+- [x] Behavioural adaptation measured across trials by the conditioning demo,
+      alongside the direct pathway weight.
+- [x] Memory decays while awake and is preserved/consolidated during rest; sleep
+      does not fabricate a memory when strength is zero.
+- [x] Memory recall biases visual receptor input and, through the existing
+      visual pathway, turning; it never writes a motor command.
+- [x] `--no-reward` and `--no-memory` switches on the organism demo, plus
+      reward/memory reporting in the final and live output.
+- [x] Tests for rewarded LTP, unscaled inhibitory updates, reward-trace
+      clamping/decay, invalid parameters, feeding reward, rest reward, memory
+      encoding/decay/consolidation/recall, memory-biased turning, and
+      reward-strengthened odour → forward weights.
+- [x] Documentation of equations, defaults, flags, measured runs, and limits.
+
+Acceptance evidence:
+
+- `cargo test` passes (95 tests: 76 unit + 2 binary + 17 integration).
+- `cargo clippy --all-targets -- -D warnings` is clean.
+- With reward, excitatory LTP is more than double the unrewarded control in the
+  two-neuron test; inhibitory updates are bit-identical with and without reward.
+- Feeding raises the reward trace and records the food position; resting raises
+  the reward trace.
+- A remembered food position biases the corresponding eye and produces a turn in
+  that direction through the network.
+- In the conditioning demo, the rewarded run ends with a stronger odour → forward
+  weight than the control (13.159 vs 11.768 mV over 40 synapses at 1,000
+  neurons, 8 trials).
+- 60 s `--food-at-light` eats 12.03 units and leaves memory at `(250, 180)` with
+  strength 0.93; 180 s `--no-food` leaves no phantom memory after the
+  sleep-consolidation fix.
+- `--no-reward` still forms a memory, and `--no-memory` still rewards feeding, so
+  the two systems can be isolated.
+
+Known phase-5 limitations:
+
+- One global reward scalar; no pathway-specific credit assignment, value
+  function, or policy.
+- Reward comes from food and rest only.
+- Spatial memory holds one position and one strength; no map, multiple sites,
+  odour identity, route, or episode replay.
+- Recall is a visual current, not a motor command.
+- Sleep consolidation is a scalar rule, not sleep staging, replay, or circadian
+  control.
+- The conditioning probe is noisy because the direct pathway is sparse; the
+  pathway-weight comparison is the stronger evidence.
+- Reward, memory, and their traces are not persisted yet; persistence is
+  phase 7.
 
 ## Phase 6 — Environment
 

@@ -4,7 +4,7 @@
 //! for phase 1's neural behaviour.
 
 use desktop_fly::{
-    Network, NeuronKind, NeuronParams, RandomProjection, Rng, StdpParams, SynapseKind,
+    Network, NeuronKind, NeuronParams, RandomProjection, RewardConfig, Rng, StdpParams, SynapseKind,
 };
 
 const DT: f32 = 0.1;
@@ -195,6 +195,140 @@ fn disabling_learning_freezes_weights() {
 
     assert_eq!(net.synapse(0).unwrap().weight, before);
     assert_eq!(net.learning_stats().total_updates(), 0);
+}
+
+#[test]
+fn reward_amplifies_excitatory_ltp_beyond_the_unrewarded_control() {
+    let run = |rewarded: bool| {
+        let mut net = two_excitatory_neurons();
+        net.add_synapse(0, 1, 2.0, SynapseKind::Excitatory, 1)
+            .unwrap();
+        net.set_reward_params(RewardConfig {
+            ltp_gain: 4.0,
+            ltd_gain: 0.0,
+            ..RewardConfig::default()
+        })
+        .unwrap();
+        if rewarded {
+            net.apply_reward(1.0);
+        }
+        let before = net.synapse(0).unwrap().weight;
+
+        force_spike(&mut net, 0);
+        net.step();
+        force_spike(&mut net, 1);
+
+        (
+            net.synapse(0).unwrap().weight - before,
+            net.learning_stats().rewarded_updates,
+        )
+    };
+
+    let (control, control_rewarded) = run(false);
+    let (rewarded, rewarded_updates) = run(true);
+
+    assert!(control > 0.0, "baseline LTP should still happen");
+    assert!(
+        rewarded > control * 2.0,
+        "reward should amplify LTP: control {control}, rewarded {rewarded}"
+    );
+    assert_eq!(control_rewarded, 0);
+    assert!(rewarded_updates > 0);
+}
+
+#[test]
+fn reward_does_not_scale_inhibitory_updates() {
+    let run = |rewarded: bool| {
+        let mut net = Network::new(DT, 8).unwrap();
+        net.add_group(
+            "pre",
+            1,
+            NeuronKind::Inhibitory,
+            NeuronParams::fast_inhibitory(),
+        )
+        .unwrap();
+        net.add_group("post", 1, NeuronKind::Excitatory, NeuronParams::default())
+            .unwrap();
+        net.add_synapse(0, 1, 10.0, SynapseKind::Inhibitory, 1)
+            .unwrap();
+        net.set_reward_params(RewardConfig {
+            ltp_gain: 4.0,
+            ltd_gain: 4.0,
+            ..RewardConfig::default()
+        })
+        .unwrap();
+        if rewarded {
+            net.apply_reward(1.0);
+        }
+
+        force_spike(&mut net, 0);
+        net.step();
+        force_spike(&mut net, 1);
+        net.synapse(0).unwrap().weight
+    };
+
+    let control = run(false);
+    let rewarded = run(true);
+    assert!(
+        (control - rewarded).abs() < 1e-6,
+        "inhibitory weights should not be reward-scaled: {control} vs {rewarded}"
+    );
+}
+
+#[test]
+fn reward_trace_is_clamped_and_decays() {
+    let mut net = two_excitatory_neurons();
+    net.set_reward_params(RewardConfig {
+        tau_ms: 100.0,
+        max_trace: 0.8,
+        ..RewardConfig::default()
+    })
+    .unwrap();
+
+    assert!((net.apply_reward(5.0) - 0.8).abs() < 1e-6);
+    assert!((net.reward_trace() - 0.8).abs() < 1e-6);
+    assert!((net.apply_reward(0.1) - 0.8).abs() < 1e-6);
+
+    for _ in 0..1_000 {
+        net.step();
+    }
+    let decayed = net.reward_trace();
+    assert!(
+        decayed > 0.0 && decayed < 0.4,
+        "trace did not decay: {decayed}"
+    );
+
+    net.clear_reward();
+    assert_eq!(net.reward_trace(), 0.0);
+}
+
+#[test]
+fn invalid_reward_parameters_are_rejected() {
+    let mut net = two_excitatory_neurons();
+    assert!(net
+        .set_reward_params(RewardConfig {
+            tau_ms: 0.0,
+            ..RewardConfig::default()
+        })
+        .is_err());
+    assert!(net
+        .set_reward_params(RewardConfig {
+            max_trace: 0.0,
+            ..RewardConfig::default()
+        })
+        .is_err());
+    assert!(net
+        .set_reward_params(RewardConfig {
+            ltp_gain: -1.0,
+            ..RewardConfig::default()
+        })
+        .is_err());
+    assert!(net
+        .set_reward_params(RewardConfig {
+            rest_reward_per_s: f32::NAN,
+            ..RewardConfig::default()
+        })
+        .is_err());
 }
 
 #[test]

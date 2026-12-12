@@ -1,4 +1,4 @@
-# Benchmarks — Phases 1–4
+# Benchmarks — Phases 1–5
 
 These are engineering measurements of the neural engine, not biological claims
 and not a guarantee for other machines. Re-run them on the machine that matters.
@@ -30,6 +30,11 @@ cargo run --release --bin brain-stability -- --neurons 1000 --seeds 3 --duration
 cargo run --release --bin fly-organism -- --neurons 1000 --duration 20
 cargo run --release --bin fly-organism -- --neurons 1000 --duration 300
 cargo run --release --bin fly-organism -- --neurons 1000 --duration 20 --no-plasticity
+cargo run --release --bin fly-organism -- --neurons 1000 --duration 60 --food-at-light
+cargo run --release --bin fly-organism -- --neurons 1000 --duration 60 --food-at-light --no-reward
+cargo run --release --bin fly-organism -- --neurons 1000 --duration 60 --food-at-light --no-memory
+cargo run --release --bin fly-conditioning
+cargo run --release --bin fly-conditioning -- --trials 12 --train-steps 20
 ```
 
 The benchmark:
@@ -267,10 +272,71 @@ These runs show that hunger, energy, ingestion, digestion, and rest are wired
 into the loop. They are not evidence of optimal foraging, learning, or insect
 metabolism.
 
+## Results — phase-5 learning and memory
+
+Phase-5 runs add reward-trace decay, reward-scaled excitatory STDP, memory
+recall injection, and memory maintenance to the closed loop. The learning and
+memory updates are scalar and do not add RNG draws.
+
+### Organism runs
+
+Representative 1,000-neuron, seed 42 runs with the closed-loop demo:
+
+| Run | Result |
+| --- | --- |
+| 20 s, default | no food reached, reward trace 0.000, memory none, 137,346 steps/s (34.3× real time), 0.67 MiB |
+| 60 s, `--food-at-light` | 12.03 of 12 food units eaten, memory `(250, 180)` strength 0.93, recall L 13.23 / R 1.18 mV, 19,207,197 rewarded updates, 143,048 steps/s (35.8×) |
+| 180 s, `--no-food` | rest 24.0 s, no phantom memory after the fix, 12,062,365 rewarded updates from rest, 147,542 steps/s (36.9×) |
+| 60 s, `--food-at-light --no-reward` | 11.73 units eaten, reward trace 0.000, 0 rewarded updates, memory still forms at strength 0.99 |
+| 60 s, `--food-at-light --no-memory` | 10.70 units eaten, reward trace 0.407, 16,222,632 rewarded updates, memory none |
+
+The rewarded-update counters are large because the default reward trace has a
+1,000 ms time constant and stays positive across many steps once food is found.
+This is a property of a global gate, not evidence that 19 million separate
+associations were learned. The `--no-reward` and `--no-memory` runs confirm that
+the two systems can be isolated: memory forms without reward, and reward works
+without memory.
+
+### Odour-conditioning demo
+
+`fly-conditioning` builds two organisms with identical wiring and pairing; only
+the rewarded run receives reward at the forward burst. Each probe measures the
+mean forward-motor response to odour alone with learning disabled.
+
+Representative output (1,000 neurons, 8 trials, 20 pairing steps, seed 42):
+
+| Trial | Rewarded pre | Rewarded post | Control pre | Control post |
+| --- | --- | --- | --- | --- |
+| 1 | 6.421 Hz | 38.609 Hz | 6.421 Hz | 38.549 Hz |
+| 2 | 38.609 | 60.613 | 38.549 | 60.475 |
+| 3 | 60.613 | 75.292 | 60.475 | 74.793 |
+| 4 | 75.292 | 85.672 | 74.793 | 84.852 |
+| 5 | 85.672 | 92.975 | 84.852 | 91.738 |
+| 6 | 92.975 | 97.726 | 91.738 | 95.815 |
+| 7 | 97.726 | 101.804 | 95.815 | 98.651 |
+| 8 | 101.804 | 103.981 | 98.651 | 100.182 |
+
+Final direct odour → forward weight: **13.159 mV** (rewarded) versus
+**11.768 mV** (control) over 40 synapses. Rewarded updates: 18,731 versus 0.
+Both runs adapt through ordinary STDP; the rewarded run is consistently ahead in
+the late trials and its direct pathway is about 12% stronger.
+
+The probe should be read as a noisy behavioural indicator, not a precise
+effect size: the direct projection is sparse, and the response is influenced by
+the rest of the relay. The pathway-weight comparison is the stronger
+measurement.
+
+The conditioning demo processes about 2,800 simulated steps plus construction
+and probe bookkeeping; it runs in well under a second of engine time on the
+reference machine. It is a teaching/demonstration program, not a throughput
+benchmark.
+
+## Target check
+
 The brief's initial goals include 10,000 neurons, 250k–500k synapses, 30–60
 simulation updates per second, ~1 GB RAM, and lightweight rendering.
 
-| Target | Phase-1 status |
+| Target | Status |
 | --- | --- |
 | 10,000 neurons | Benchmarked |
 | 250k–500k synapses | 500k benchmarked |
@@ -280,9 +346,9 @@ simulation updates per second, ~1 GB RAM, and lightweight rendering.
 
 At `dt = 0.25 ms`, real-time simulation needs 4,000 steps/s. The network achieves
 about 16.2k steps/s with STDP, and the full 10k closed-loop organism reaches
-about 15k steps/s. Body, sensors, motor decoding, and survival are already inside
-those organism numbers; rendering and desktop integration are not. Phase 8 will
-profile the whole application once the overlay exists.
+about 15k steps/s. Body, sensors, motor decoding, survival, reward, and memory are
+already inside those organism numbers; rendering and desktop integration are not.
+Phase 8 will profile the whole application once the overlay exists.
 
 ## Caveats
 
@@ -298,10 +364,12 @@ profile the whole application once the overlay exists.
 - Timing 5,000 steps (1.25 s simulated) is enough for phase 1 but not a
   substitute for long-duration profiling.
 - The organism scene is a placeholder. Its path is a demonstration that the
-  loop works, not evidence of navigation, learning, or insect cognition.
+  loop works, not evidence of navigation or insect cognition. Phase 5 adds
+  reduced reward learning and memory, but the conditioning probe is noisy and
+  does not establish insect-like associative cognition.
 - Organism wall time includes sensor sampling, survival updates, motor filtering,
-  and body integration, so it is not directly comparable to the raw network
-  benchmark.
+  body integration, reward-trace decay, memory recall, and memory maintenance, so
+  it is not directly comparable to the raw network benchmark.
 - A live dashboard run throttles to real time by default, so its wall clock says
   nothing about throughput. The demo's final report prints engine time
   separately, measured only around `organism.step`, and derives steps/s and the
