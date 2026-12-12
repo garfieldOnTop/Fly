@@ -1,17 +1,20 @@
-//! Phase 3 organism: receptors, spiking brain, motor readout, and body.
+//! Organism: receptors, spiking brain, motor readout, body, and survival.
 //!
 //! The organism owns a nine-group spiking network, a small sensor model, a
-//! filtered motor readout, and a [`Body`]. Each simulation step is a closed
-//! loop:
+//! filtered motor readout, a [`Body`], and slow survival physiology. Each
+//! simulation step is a closed loop:
 //!
 //! ```text
+//! survival -> sensory/background gain
 //! scene -> receptor currents -> sensory neurons -> local/inhibitory/motor
 //!       -> motor spikes -> filtered rates -> motor drive -> body motion
+//!       -> activity -> hunger/energy/rest update
 //! ```
 //!
 //! There is no scripted movement and no direct sensor-to-motor mapping. Sensors
 //! inject current; the network decides what spikes; the body integrates only
-//! the decoded motor rates.
+//! the decoded motor rates. Survival state changes receptor gain and background
+//! drive, not motor commands.
 
 use std::ops::Range;
 
@@ -22,6 +25,7 @@ use crate::rng::Rng;
 use crate::senses::{
     receptor_currents, sample_scene, ReceptorCurrents, SenseConfig, SensorFrame, SensoryScene,
 };
+use crate::survival::{FoodPatch, SurvivalConfig, SurvivalModulation, SurvivalState};
 
 /// Parameters for filtering motor spikes and decoding a drive.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,6 +145,10 @@ pub struct OrganismConfig {
     pub motor: MotorConfig,
     /// Internal drive.
     pub drive: OrganismDriveConfig,
+    /// Slow survival physiology.
+    pub survival: SurvivalConfig,
+    /// Placeholder food source.
+    pub food: FoodPatch,
     /// Placeholder sensory scene.
     pub scene: SensoryScene,
 }
@@ -148,6 +156,7 @@ pub struct OrganismConfig {
 impl OrganismConfig {
     /// A standard organism configuration.
     pub fn new(neurons: usize) -> Self {
+        let scene = SensoryScene::default();
         Self {
             neurons,
             dt_ms: 0.25,
@@ -157,7 +166,9 @@ impl OrganismConfig {
             senses: SenseConfig::default(),
             motor: MotorConfig::default(),
             drive: OrganismDriveConfig::default(),
-            scene: SensoryScene::default(),
+            survival: SurvivalConfig::default(),
+            food: FoodPatch::new(scene.odour, 12.0, 24.0, 0.5),
+            scene,
         }
     }
 
@@ -178,6 +189,12 @@ impl OrganismConfig {
             .validate()
             .map_err(NetworkError::InvalidProjection)?;
         self.drive
+            .validate()
+            .map_err(NetworkError::InvalidProjection)?;
+        self.survival
+            .validate()
+            .map_err(NetworkError::InvalidProjection)?;
+        self.food
             .validate()
             .map_err(NetworkError::InvalidProjection)?;
         Ok(())
@@ -306,7 +323,7 @@ pub fn decode_motor(rates: MotorRates, config: &MotorConfig) -> MotorDrive {
     }
 }
 
-/// A complete phase-3 organism.
+/// A complete organism with body, sensors, and survival.
 #[derive(Debug)]
 pub struct Organism {
     /// Spiking network.
@@ -333,6 +350,14 @@ pub struct Organism {
     pub last_drive: MotorDrive,
     /// Most recent receptor currents.
     pub last_currents: ReceptorCurrents,
+    /// Slow survival state.
+    pub survival: SurvivalState,
+    /// Placeholder food source.
+    pub food: FoodPatch,
+    /// Input-side modulation derived from survival state for this step.
+    pub last_modulation: SurvivalModulation,
+    /// Food ingested during the most recent step, in food units.
+    pub last_food_consumed: f32,
     background_draws: usize,
 }
 
@@ -348,6 +373,10 @@ impl Organism {
     }
 
     /// Apply receptor currents for one frame.
+    ///
+    /// `frame` is the effective receptor input. [`Organism::step`] applies the
+    /// current survival gain before calling this; callers that inject a frame
+    /// directly bypass that gain on purpose.
     pub fn apply_senses(&mut self, frame: &SensorFrame) -> Result<(), NetworkError> {
         let currents = receptor_currents(frame, &self.config.senses);
         self.last_currents = currents;
@@ -372,14 +401,19 @@ impl Organism {
 
     /// Advance the closed loop by one simulation step.
     ///
-    /// Sensor frames are sampled from the current body pose before the network
-    /// step. Motor spikes from this step are filtered and integrated into the
-    /// body after the network step.
+    /// Survival state sets input-side gains, the scene is sampled from the
+    /// current body pose, and the network steps. Motor spikes from this step are
+    /// filtered, decoded, and integrated into the body. Feeding happens on
+    /// contact with the placeholder food patch; hunger, energy, and rest then
+    /// update from this step's activity.
     pub fn step(&mut self, rng: &mut Rng) -> Result<(), NetworkError> {
+        let modulation = self.survival.modulation();
+        self.last_modulation = modulation;
+
         let frame = sample_scene(&self.scene, self.body.position(), self.body.heading);
         self.last_frame = frame;
-        self.apply_senses(&frame)?;
-        self.apply_background(rng)?;
+        self.apply_senses(&modulation.apply(frame))?;
+        self.apply_background(rng, modulation.background_gain)?;
 
         self.network.step();
 
@@ -389,10 +423,43 @@ impl Organism {
         self.last_rates = self.readout.rates();
         self.last_drive = decode_motor(self.last_rates, &self.config.motor);
         self.body.step(self.last_drive, dt_ms / 1000.0);
+
+        let dt_s = dt_ms / 1000.0;
+        self.try_feed(dt_s);
+        self.survival.update(dt_s, body_activity(&self.body));
         Ok(())
     }
 
-    fn apply_background(&mut self, rng: &mut Rng) -> Result<(), NetworkError> {
+    /// Eat from the placeholder food patch if the body is inside its radius.
+    ///
+    /// Returns the amount ingested this call, in food units.
+    pub fn try_feed(&mut self, dt_s: f32) -> f32 {
+        self.last_food_consumed = 0.0;
+        if !self.food.is_available() || !dt_s.is_finite() || dt_s <= 0.0 {
+            return 0.0;
+        }
+        let dx = self.body.x - self.food.position[0];
+        let dy = self.body.y - self.food.position[1];
+        if dx.hypot(dy) > self.food.radius {
+            return 0.0;
+        }
+        let offered = (self.food.bite_rate * dt_s).min(self.food.amount).max(0.0);
+        let accepted = self.survival.feed(offered);
+        self.food.amount -= accepted;
+        self.last_food_consumed = accepted;
+        accepted
+    }
+
+    fn apply_background(
+        &mut self,
+        rng: &mut Rng,
+        background_gain: f32,
+    ) -> Result<(), NetworkError> {
+        let gain = if background_gain.is_finite() {
+            background_gain.max(0.0)
+        } else {
+            1.0
+        };
         // Tonic drive. Receptors receive their own sensor currents, so only
         // the processing and motor populations get this extra bias.
         let local = self.network.group_id("local").expect("built above");
@@ -403,23 +470,23 @@ impl Organism {
         };
         for neuron in self.network.group(local).expect("built above").range() {
             self.network
-                .add_external_current(neuron, self.config.drive.local_tonic_mv)?;
+                .add_external_current(neuron, self.config.drive.local_tonic_mv * gain)?;
         }
         for neuron in self.network.group(inhibitory).expect("built above").range() {
             self.network
-                .add_external_current(neuron, self.config.drive.inhibitory_tonic_mv)?;
+                .add_external_current(neuron, self.config.drive.inhibitory_tonic_mv * gain)?;
         }
         for neuron in self.motors.forward_range.clone() {
             self.network
-                .add_external_current(neuron, self.config.drive.motor_tonic_mv)?;
+                .add_external_current(neuron, self.config.drive.motor_tonic_mv * gain)?;
         }
         for neuron in self.motors.left_range.clone() {
             self.network
-                .add_external_current(neuron, self.config.drive.motor_tonic_mv)?;
+                .add_external_current(neuron, self.config.drive.motor_tonic_mv * gain)?;
         }
         for neuron in self.motors.right_range.clone() {
             self.network
-                .add_external_current(neuron, self.config.drive.motor_tonic_mv)?;
+                .add_external_current(neuron, self.config.drive.motor_tonic_mv * gain)?;
         }
 
         let probability = self.config.drive.background_hz * self.network.dt_ms() / 1000.0;
@@ -427,14 +494,14 @@ impl Organism {
             let target = local_start + rng.range_usize(0, local_len - 1);
             if rng.chance(probability) {
                 self.network
-                    .add_input_pulse(target, self.config.drive.background_kick_mv)?;
+                    .add_input_pulse(target, self.config.drive.background_kick_mv * gain)?;
             }
         }
         Ok(())
     }
 }
 
-/// Build a phase-3 organism.
+/// Build an organism with body, senses, and survival.
 ///
 /// Group shares are fixed: 6% left vision, 6% right vision, 4% odour, 4% touch,
 /// 48% local excitatory, 20% inhibitory, and 4% for each of three motor pools.
@@ -780,6 +847,8 @@ pub fn build_organism(config: &OrganismConfig) -> Result<Organism, NetworkError>
         [forward_range.len(), left_range.len(), right_range.len()],
     );
     let last_frame = sample_scene(&config.scene, body.position(), body.heading);
+    let survival = SurvivalState::new(config.survival);
+    let last_modulation = survival.modulation();
 
     Ok(Organism {
         network,
@@ -810,12 +879,31 @@ pub fn build_organism(config: &OrganismConfig) -> Result<Organism, NetworkError>
         last_rates: MotorRates::default(),
         last_drive: MotorDrive::default(),
         last_currents: ReceptorCurrents::default(),
+        survival,
+        food: config.food,
+        last_modulation,
+        last_food_consumed: 0.0,
         background_draws,
     })
 }
 
 fn share(neurons: usize, percent: usize) -> usize {
     ((neurons * percent + 50) / 100).max(1)
+}
+
+/// Normalised movement activity in `[0, 1]` from the body state.
+fn body_activity(body: &Body) -> f32 {
+    let speed = if body.config.max_speed > 0.0 {
+        (body.speed / body.config.max_speed).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let turn = if body.config.max_turn_rate > 0.0 {
+        (body.turn_rate.abs() / body.config.max_turn_rate).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (0.75 * speed + 0.25 * turn).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -1009,5 +1097,66 @@ mod tests {
             right < 0.0,
             "light on the right should turn right, got {right}"
         );
+    }
+
+    #[test]
+    fn food_contact_feeds_only_inside_the_patch() {
+        let mut organism = build_organism(&OrganismConfig::new(100)).unwrap();
+        let patch = organism.food;
+        let hunger = organism.survival.hunger;
+
+        organism.body.x = patch.position[0] + patch.radius + 1.0;
+        organism.body.y = patch.position[1];
+        assert_eq!(organism.try_feed(0.1), 0.0);
+        assert_eq!(organism.food.amount, patch.amount);
+
+        organism.body.x = patch.position[0];
+        organism.body.y = patch.position[1];
+        let eaten = organism.try_feed(0.1);
+        assert!(eaten > 0.0);
+        assert!(organism.food.amount < patch.amount);
+        assert!(organism.survival.food_eaten > 0.0);
+        assert!(organism.survival.hunger < hunger);
+        assert!(organism.survival.gut > 0.0);
+
+        // A full gut accepts nothing, so food stays in the patch.
+        organism.survival.gut = organism.survival.config().max_gut;
+        let left = organism.food.amount;
+        assert_eq!(organism.try_feed(0.1), 0.0);
+        assert_eq!(organism.food.amount, left);
+    }
+
+    #[test]
+    fn activity_and_rest_modulate_the_input_side_only() {
+        let mut organism = build_organism(&OrganismConfig::new(100)).unwrap();
+        assert!(body_activity(&organism.body) < 0.01);
+
+        organism.survival.hunger = 1.0;
+        organism.survival.energy = 0.0;
+        let tired_gain = organism.survival.modulation();
+        organism.survival.energy = 1.0;
+        organism.survival.resting = true;
+        let resting_gain = organism.survival.modulation();
+        assert!(tired_gain.vision_gain < resting_gain.vision_gain);
+        assert!(resting_gain.background_gain < tired_gain.background_gain);
+
+        // Survival state never writes to the motor readout or body drive.
+        let rates = organism.last_rates;
+        let drive = organism.last_drive;
+        organism.survival.update(1.0, 1.0);
+        assert_eq!(organism.last_rates, rates);
+        assert_eq!(organism.last_drive, drive);
+    }
+
+    #[test]
+    fn body_activity_tracks_speed_and_turn_rate() {
+        let mut body = Body::new(BodyConfig::default());
+        body.speed = body.config.max_speed * 0.5;
+        let slow = body_activity(&body);
+        body.speed = body.config.max_speed;
+        body.turn_rate = body.config.max_turn_rate;
+        let fast = body_activity(&body);
+        assert!(fast > slow);
+        assert!(fast <= 1.0);
     }
 }

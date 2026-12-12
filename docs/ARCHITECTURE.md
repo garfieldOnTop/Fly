@@ -1,12 +1,12 @@
-# Architecture — Phase 3 organism
+# Architecture — Phases 1–4
 
 This document explains what is implemented, why it is built this way, and where
 the model stops being biological. It is the engineering companion to the code.
 
 ## 1. Scope
 
-Phases 1–3 provide a headless spiking neural network, a reusable circuit, and a
-closed sensorimotor organism:
+Phases 1–4 provide a headless spiking neural network, a reusable circuit, a
+closed sensorimotor organism, and slow survival physiology:
 
 - leaky integrate-and-fire (LIF) neurons,
 - delayed excitatory and inhibitory synapses,
@@ -15,12 +15,13 @@ closed sensorimotor organism:
 - a three-group circuit that scales from 100 to 10,000 neurons,
 - a nine-group organism with vision, odour, and touch receptors,
 - filtered motor readout and 2D body physics,
+- hunger, energy, feeding, rest, and metabolism as input-side modulation,
 - deterministic simulation, group-level inspection, and stability tooling.
 
-It does **not** contain a world, food, obstacles, metabolism, reward learning, a
-renderer, a Windows overlay, persistence, or a dashboard. Those arrive in later
-phases. The neural engine, body, and senses form a standalone library
-(`src/lib.rs`) with no platform code.
+It does **not** contain a full world, distributed food, obstacles, reward
+learning, a renderer, a Windows overlay, persistence, or a dashboard. Those
+arrive in later phases. The neural engine, body, senses, and survival layer form
+a standalone library (`src/lib.rs`) with no platform code.
 
 ## 2. Layering
 
@@ -29,25 +30,27 @@ binaries (main.rs, brain_bench.rs, stability.rs, organism.rs)
             │
             ▼
 organism (senses → spiking network → motor readout → body)
-            │                         │
-            ▼                         ▼
-circuit (groups, wiring, drive)   monitoring (read-only snapshots)
-            │
-            ▼
-brain::network  ── simulation loop, CSR, delays, STDP integration
-   │       │
-   │       ├── brain::neuron     parameters, kinds
-   │       ├── brain::synapse    packed connection records
-   │       ├── brain::plasticity STDP math, soft bounds
-   │       └── brain::learning   config, counters
+   │        │                         │
+   │        ▼                         ▼
+   │  circuit (groups, wiring, drive)   monitoring (read-only snapshots)
+   │        │
+   │        ▼
+   │  brain::network  ── simulation loop, CSR, delays, STDP integration
+   │     │       │
+   │     │       ├── brain::neuron     parameters, kinds
+   │     │       ├── brain::synapse    packed connection records
+   │     │       ├── brain::plasticity STDP math, soft bounds
+   │     │       └── brain::learning   config, counters
+   │     ▼
+   │  rng (deterministic xorshift64*)
    ▼
-rng (deterministic xorshift64*)
+survival (hunger, energy, feeding, rest, metabolism)
 ```
 
 The dependency direction is one-way. `network` knows about neurons, synapses,
-plasticity, and learning; `circuit` and `organism` drive the network; `body` and
-`senses` are small leaf models; `monitoring` only reads the network. None of them
-know about rendering or Windows.
+plasticity, and learning; `circuit` and `organism` drive the network; `body`,
+`senses`, and `survival` are small leaf models; `monitoring` only reads the
+network. None of them know about rendering or Windows.
 
 ## 3. Units and conventions
 
@@ -309,9 +312,9 @@ Groups and synapses are validated at construction, not at simulation time.
 
 ## 11. Testing strategy
 
-`cargo test` runs 68 tests:
+`cargo test` runs 80 tests:
 
-**Unit tests (53)** cover:
+**Unit tests (65)** cover:
 
 - neuron parameter validation and rheobase,
 - exact single-pulse PSP peak (including equal time constants),
@@ -324,8 +327,10 @@ Groups and synapses are validated at construction, not at simulation time.
 - sensor clamping, distance attenuation, eye asymmetry, and touch proximity,
 - motor filtering, pool normalisation, threshold decoding, and turn sign,
 - organism group coverage, determinism, receptor routing, motor-driven motion,
-  and closed-loop light steering,
-- group snapshots, connectivity matrix, weight summary, and activity traces.
+  closed-loop light steering, and food-contact feeding,
+- group snapshots, connectivity matrix, weight summary, and activity traces,
+- hunger and energy dynamics, rest hysteresis, digestion, gut capacity, feeding,
+  survival modulation ranges, and food-patch validation.
 
 **Binary tests (2)** cover the live path renderer: grid shape, start/end
 markers, and optional scene bounds.
@@ -350,16 +355,17 @@ they are intentionally behavioural rather than implementation-coupled.
 
 ## 12. Performance decisions
 
-Current decisions (phases 1–3):
+Current decisions (phases 1–4):
 
 - **SoA + packed synapses + CSR.** Cache-friendly, no per-neuron allocation.
 - **Pre-allocated delay ring and spike buffer.** No step-time allocation.
 - **Single-threaded.** The rules say benchmark before parallelising. On the
   reference Ryzen 5 3400G, 10k neurons / 500k synapses with STDP run at about
   16k steps/s (0.062 ms/step), the 10k phase-2 circuit runs at about 9k steps/s,
-  and the 10k phase-3 organism runs at about 15k steps/s. All are above the
-  real-time requirement at `dt = 0.25 ms` (4,000 steps/s). Rayon would add
-  complexity without a demonstrated need yet.
+  and the 10k organism runs at about 15k steps/s. All are above the real-time
+  requirement at `dt = 0.25 ms` (4,000 steps/s). The phase-4 survival update is a
+  few scalar operations per step and does not change these figures materially.
+  Rayon would add complexity without a demonstrated need yet.
 - **No GPU.** Rendering is not implemented; the neural engine is compute-light
   at this scale.
 - **`f32` state, `f64` time.** Voltages and weights do not need `f64`; absolute
@@ -375,10 +381,10 @@ close to being challenged (~13 MiB at 10k/500k).
 
 | Feature | Why it is absent now |
 | --- | --- |
-| Flying / altitude / landing | Phase 3 is ground locomotion only; flight physics and wings come later. |
-| Feeding, rest, sleep, metabolism | Phase 4; motivational input, not scripted actions. |
+| Flying / altitude / landing | Ground locomotion only; flight physics and wings come later. |
+| Full sleep architecture / circadian rhythm | Phase 4 has a homeostatic rest state, not sleep staging. |
 | Reward / memory | Phase 5; STDP alone is not reward learning. |
-| World, food, obstacles, real light/odour fields | Phase 6; phase 3 uses a placeholder scene. |
+| World, distributed food, obstacles, real light/odour fields | Phase 6; phase 4 has one placeholder food patch and scene. |
 | Overlay / click-through | Phase 7; Windows-specific code must stay outside the brain. |
 | Saves | Phase 7; versioned format and atomic writes are needed. |
 | Dashboard | Phase 7/8; terminal inspection is enough for now. |
@@ -393,9 +399,9 @@ close to being challenged (~13 MiB at 10k/500k).
 - **Motor decoding (phase 3):** phase 3 filters spikes from three motor pools
   and maps them to forward speed and turn rate. The mapping is physical, not an
   animation script; later phases can add flight, feeding, and rest pools.
-- **Motivation (phase 4):** hunger/energy should modulate sensory gain,
-  background currents, or neuromodulatory signals that alter plasticity — not
-  call `walk_to_food()`.
+- **Motivation (phase 4, implemented):** hunger/energy modulate sensory gain and
+  background currents, not motor commands. Phase 5 can extend the same state to
+  reward-modulated plasticity; it still must not call `walk_to_food()`.
 - **Memory (phase 5):** reward-modulated STDP, eligibility traces, and a
   spatial memory structure separate from the network. Keep it inside the
   simulation, no LLM.
@@ -444,6 +450,31 @@ close to being challenged (~13 MiB at 10k/500k).
 
 These are simulation parameters chosen for a stable, active 100-neuron circuit.
 They are not measurements from *Drosophila*.
+
+### Survival
+
+| Parameter | Value |
+| --- | --- |
+| `hunger_rate_per_s` | 0.006 |
+| `activity_hunger_rate_per_s` | 0.012 |
+| `energy_drain_per_s` | 0.003 |
+| `activity_energy_drain_per_s` | 0.010 |
+| `rest_recovery_per_s` | 0.05 |
+| `rest_enter_energy` / `rest_exit_energy` | 0.25 / 0.65 |
+| `metabolism_per_s` | 0.25 food units/s |
+| `energy_per_food_unit` | 0.40 |
+| `hunger_relief_per_food_unit` | 0.25 |
+| `max_gut` | 2.0 food units |
+| `hunger_odour_gain` | 0.70 |
+| `low_energy_vision_gain` | 0.55 |
+| `energy_background_floor` | 0.60 |
+| `hunger_background_gain` | 0.30 |
+| `rest_background_gain` | 0.45 |
+| initial hunger / energy | 0.35 / 0.90 |
+
+A full hunger cycle from 0 to 1 takes roughly 80 s at rest and 55 s at full
+activity; a full energy reserve drains in roughly 300 s awake and refills in
+about 8 s of rest. These are demo timescales, not measured fly metabolism.
 
 ## 16. Known limitations
 
@@ -578,8 +609,9 @@ integrates only a drive decoded from motor-neuron spikes**. There is no scripted
 path, no `walk_to_light()` call, and no direct sensor-to-body shortcut.
 
 The phase-3 scope is ground locomotion: forward speed and turning. Flying,
-altitude, take-off/landing, feeding, resting, collision, and real vision or
-olfaction remain TODO for later phases.
+altitude, take-off/landing, collision, and real vision or olfaction remain TODO
+for later phases. Feeding and rest arrive in phase 4; they modulate inputs rather
+than overriding the motor loop.
 
 ### 19.2 Nine-group network
 
@@ -741,5 +773,137 @@ learning.
 - The motor readout averages pool rates; it has no muscle recruitment or
   left/right gait dynamics.
 - The body is a point mass with drag, not articulated biomechanics.
-- No hunger, energy, rest, reward, or memory. These are phase 4/5.
+- No hunger, energy, rest, reward, or memory in phase 3. Hunger, energy, feeding,
+  and rest are added in phase 4; reward and memory remain phase 5.
+
+## 20. Phase 4 survival
+
+### 20.1 Scope and the honesty rule
+
+Phase 4 adds slow physiological state: hunger, energy, gut contents, feeding,
+rest, and metabolism. The rule is the same as in phase 3: **survival state
+changes the input side of the brain, not the motor command**. It scales receptor
+gain and tonic/ambient drive. It never writes a motor rate, a body velocity, or a
+scripted feeding action.
+
+The fly feeds only by contacting the placeholder food patch. Nothing decides
+"the fly should eat now"; contact plus a bite rate determines ingestion.
+
+### 20.2 State and update
+
+Hunger rises with time and activity:
+
+```text
+hunger <- clamp(hunger + (hunger_rate + activity * activity_hunger_rate) * dt)
+```
+
+While awake, energy drains at a baseline plus an activity-dependent term; while
+resting, it recovers:
+
+```text
+awake:   energy <- clamp(energy - (drain + activity * activity_drain) * dt)
+resting: energy <- clamp(energy + rest_recovery * dt)
+```
+
+Food in the gut is processed independently of the current movement:
+
+```text
+processed <- min(gut, metabolism_rate * dt)
+gut       <- gut - processed
+energy    <- clamp(energy + processed * energy_per_food_unit)
+```
+
+Ingestion adds to the gut and relieves hunger immediately:
+
+```text
+accepted <- min(food_units, max_gut - gut)
+gut      <- gut + accepted
+hunger   <- clamp(hunger - hunger_relief * accepted)
+```
+
+Rest uses hysteresis so it cannot chatter at one threshold: energy at or below
+`rest_enter_energy` enters rest, and energy at or above `rest_exit_energy` leaves
+it. Activity is `0.75 * speed / max_speed + 0.25 * |turn_rate| / max_turn_rate`,
+clamped to `[0, 1]`.
+
+### 20.3 Modulation, not motor control
+
+Survival state produces four gains:
+
+```text
+vision_gain     = low_energy_vision_gain + (1 - low_energy_vision_gain) * energy
+odour_gain      = 1 + hunger_odour_gain * hunger
+touch_gain      = 1
+energy_factor   = energy_background_floor + (1 - energy_background_floor) * energy
+background_gain = (1 + hunger_background_gain * hunger) * energy_factor
+                  * (resting ? rest_background_gain : 1)
+```
+
+`vision_gain`, `odour_gain`, and `touch_gain` multiply the sampled sensor frame
+before receptor currents are computed, then the frame is clamped to `[0, 1]`.
+`background_gain` multiplies the local/inhibitory/motor tonic currents and the
+ambient pulse amplitude. A hungry fly is more odour-sensitive; a tired fly has
+dimmer vision and weaker spontaneous drive; a resting fly has much weaker
+background drive.
+
+This is deliberately one-way. The brain still receives spikes, decides what to
+spike, and drives the body through the normal motor readout. Phase 4 does not add
+a `feed()` motor pool or a direct rest clamp.
+
+### 20.4 Food patch
+
+`FoodPatch` is a single circular source with a position, amount, contact radius,
+and bite rate. On each step, if the body is inside the radius and food remains,
+the organism offers `min(bite_rate * dt, amount)` to `SurvivalState` and removes
+only what the gut accepts. The patch depletes and does not regrow in phase 4.
+
+This is intentionally smaller than phase 6. It gives feeding a physical trigger
+and makes hunger/energy observable without pretending to be a world model.
+
+### 20.5 Step order
+
+`Organism::step` now runs:
+
+1. derive survival modulation from the current state,
+2. sample the scene at the body pose,
+3. apply survival gain to the sensor frame,
+4. inject receptor currents,
+5. add gain-scaled tonic and ambient drive,
+6. step the spiking network,
+7. filter motor spikes and decode forward/turn drive,
+8. integrate the body,
+9. consume food if in contact,
+10. update hunger, energy, gut, and rest from this step's activity.
+
+The ordering keeps the loop causal: state from the previous step modulates this
+step's input, and this step's movement affects the next state update.
+
+### 20.6 Measured behaviour
+
+Representative runs at 1,000 neurons, seed 42:
+
+- **20 s, default patch at the odour source:** hunger rises 0.35 → 0.62, energy
+  falls 0.90 → 0.71, no food is reached, path about 500 units, ~170k steps/s
+  (42× real time).
+- **60 s, `--food-at-light`:** the fly reaches and circles the light, eats about
+  10.35 of 12 food units, hunger falls to 0, energy recovers to 1.0 through
+  digestion and rest-free recovery.
+- **180 s, `--no-food`:** hunger reaches 1.0, energy falls to the rest threshold,
+  the fly rests for about 24 s total, and it ends awake at energy 0.58 with hunger
+  still saturated.
+
+These are single-seed demo measurements, not population statistics.
+
+### 20.7 Phase-4 limitations
+
+- One placeholder patch, no distributed or regrowing food.
+- One nutrient type; no water, toxins, or food quality.
+- Rest is a binary homeostatic state, not sleep staging or circadian rhythm.
+- Hunger and energy are scalar and identical across individuals.
+- Feeding has no mouth, proboscis, or ingestion biomechanics.
+- No feeding motor pool or learned food-seeking; odour still only modulates
+  forward drive.
+- Reward learning and food memory are phase 5.
+- Survival state is not saved yet; persistence is phase 7.
+- The timescales are chosen for a watchable demo, not measured fly metabolism.
 

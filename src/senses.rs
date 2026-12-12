@@ -1,4 +1,4 @@
-//! Receptor encoding for the phase-3 organism.
+//! Receptor encoding for the organism.
 //!
 //! The fly has four receptor pools: left and right vision, odour, and touch.
 //! A [`SensorFrame`] holds normalised sensory intensity, [`receptor_currents`]
@@ -129,7 +129,7 @@ pub fn receptor_currents(frame: &SensorFrame, config: &SenseConfig) -> ReceptorC
     }
 }
 
-/// A deliberately small sensory scene used by the phase-3 demo.
+/// A deliberately small sensory scene used by the demo.
 ///
 /// It is not the phase-6 world: there is no food, no obstacle collision, and
 /// no diffusion. It only gives the receptors something to measure while the

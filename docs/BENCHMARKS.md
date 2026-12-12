@@ -1,4 +1,4 @@
-# Benchmarks — Phases 1–3
+# Benchmarks — Phases 1–4
 
 These are engineering measurements of the neural engine, not biological claims
 and not a guarantee for other machines. Re-run them on the machine that matters.
@@ -246,7 +246,26 @@ The same 20 s, 1,000-neuron run with `--no-plasticity` still reaches the light
 sensorimotor loop therefore depends on the wired network and receptor input, not
 on STDP. STDP changes details and drift, not the existence of the behaviour.
 
+## Results — phase-4 survival
 
+Representative 1,000-neuron, seed 42 runs with the closed-loop demo:
+
+| Run | Result |
+| --- | --- |
+| 20 s, default food patch | hunger 0.35 → 0.62, energy 0.90 → 0.71, no food reached, path 499.5, ~170k steps/s (42× real time) |
+| 60 s, `--food-at-light` | about 10.35 of 12 food units eaten, hunger 0, energy 1.0, path 1,627.7 |
+| 180 s, `--no-food` | rest 24.0 s total, hunger 1.0, energy 0.58, path 4,329.1 |
+
+The survival update is a few scalar operations per step with no allocation and
+no additional RNG draws. It has not been profiled separately. Repeated 20 s runs
+on this machine measured about 165k–172k steps/s at 1,000 neurons and about
+12k steps/s at 10,000 neurons. The 10,000-neuron figure is below the ~15k
+recorded for phase 3; session-to-session variation is plausible, but phase 8
+should isolate the survival and dashboard costs before drawing conclusions.
+
+These runs show that hunger, energy, ingestion, digestion, and rest are wired
+into the loop. They are not evidence of optimal foraging, learning, or insect
+metabolism.
 
 The brief's initial goals include 10,000 neurons, 250k–500k synapses, 30–60
 simulation updates per second, ~1 GB RAM, and lightweight rendering.
@@ -261,8 +280,8 @@ simulation updates per second, ~1 GB RAM, and lightweight rendering.
 
 At `dt = 0.25 ms`, real-time simulation needs 4,000 steps/s. The network achieves
 about 16.2k steps/s with STDP, and the full 10k closed-loop organism reaches
-about 15k steps/s. Body, sensors, and motor decoding are already inside those
-organism numbers; rendering and desktop integration are not. Phase 8 will
+about 15k steps/s. Body, sensors, motor decoding, and survival are already inside
+those organism numbers; rendering and desktop integration are not. Phase 8 will
 profile the whole application once the overlay exists.
 
 ## Caveats
@@ -280,8 +299,9 @@ profile the whole application once the overlay exists.
   substitute for long-duration profiling.
 - The organism scene is a placeholder. Its path is a demonstration that the
   loop works, not evidence of navigation, learning, or insect cognition.
-- Organism wall time includes sensor sampling, motor filtering, and body
-  integration, so it is not directly comparable to the raw network benchmark.
+- Organism wall time includes sensor sampling, survival updates, motor filtering,
+  and body integration, so it is not directly comparable to the raw network
+  benchmark.
 - A live dashboard run throttles to real time by default, so its wall clock says
   nothing about throughput. The demo's final report prints engine time
   separately, measured only around `organism.step`, and derives steps/s and the

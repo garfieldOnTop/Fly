@@ -1,9 +1,10 @@
-//! Phase 3 demo: a closed sensorimotor loop with a body.
+//! Closed sensorimotor demo with survival physiology.
 //!
 //! The fly samples a small sensory scene, injects receptor currents into its
-//! spiking network, filters motor spikes into rates, and moves a 2D body. No
-//! movement is scripted. This binary is headless; the desktop overlay is a
-//! later phase.
+//! spiking network, filters motor spikes into rates, and moves a 2D body. Hunger,
+//! energy, feeding, and rest modulate receptor gain and background drive. No
+//! movement is scripted. This binary is headless; the desktop overlay is a later
+//! phase.
 
 use std::error::Error;
 use std::io::{IsTerminal, Write};
@@ -25,6 +26,8 @@ struct DemoConfig {
     live: Option<bool>,
     refresh_ms: u64,
     speed: Option<f64>,
+    food_amount: f32,
+    food_at_light: bool,
 }
 
 impl Default for DemoConfig {
@@ -38,6 +41,8 @@ impl Default for DemoConfig {
             live: None,
             refresh_ms: 50,
             speed: None,
+            food_amount: 12.0,
+            food_at_light: false,
         }
     }
 }
@@ -62,6 +67,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     organism_config.dt_ms = config.dt_ms;
     organism_config.seed = config.seed;
     organism_config.plasticity = config.plasticity;
+    organism_config.food.amount = config.food_amount;
+    if config.food_at_light {
+        organism_config.food.position = organism_config.scene.light;
+    }
     let mut organism = build_organism(&organism_config)?;
     let scene = organism.scene;
     let initial_weights = weight_summary(&organism.network);
@@ -127,7 +136,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             samples += 1;
             if !live {
                 println!(
-                    "t={:>5.1}s pos=({:>7.1},{:>7.1}) hd={:>6.2} v={:>5.1} | vis {:.2}/{:.2} od {:.2} touch {:.2} | motor f {:>5.1} l {:>5.1} r {:>5.1} | drive {:>5.1}/{:>+5.1}",
+                    "t={:>5.1}s pos=({:>7.1},{:>7.1}) hd={:>6.2} v={:>5.1} | vis {:.2}/{:.2} od {:.2} touch {:.2} | motor f {:>5.1} l {:>5.1} r {:>5.1} | drive {:>5.1}/{:>+5.1} | need h {:.2} e {:.2}",
                     step as f64 * f64::from(organism.network.dt_ms()) / 1000.0,
                     organism.body.x,
                     organism.body.y,
@@ -141,7 +150,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     rates.left_hz,
                     rates.right_hz,
                     drive.forward_hz,
-                    drive.turn_hz
+                    drive.turn_hz,
+                    organism.survival.hunger,
+                    organism.survival.energy
                 );
             }
         }
@@ -181,6 +192,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         config.duration_s,
     );
     println!();
+    print_survival(&organism);
+    println!();
     print_group_stats(&organism, config.duration_s);
     println!();
     print_sensor_motor_summary(&sensor_totals, &motor_totals, samples);
@@ -200,7 +213,7 @@ fn print_intro(
     scene: &SensoryScene,
     initial_weights: &desktop_fly::monitoring::WeightSummary,
 ) {
-    println!("Desktop Fly — phase 3 organism");
+    println!("Desktop Fly — phase 4 organism");
     println!("=============================");
     println!(
         "{} neurons | {:.2} s | dt {:.3} ms | seed {} | plasticity {}\n",
@@ -219,6 +232,66 @@ fn print_intro(
     println!();
     print_scene(scene);
     println!();
+    print_survival_setup(organism);
+    println!();
+}
+
+fn print_survival_setup(organism: &Organism) {
+    let config = &organism.config.survival;
+    let initial = desktop_fly::SurvivalState::new(*config);
+    let modulation = initial.modulation();
+    let food = organism.config.food;
+    println!("survival");
+    println!(
+        "  hunger {:.2} | energy {:.2} | gut 0.00 | awake",
+        initial.hunger, initial.energy
+    );
+    println!(
+        "  food {:.1} units at ({:.0},{:.0}) | radius {:.0} | bite {:.1}/s{}",
+        food.amount,
+        food.position[0],
+        food.position[1],
+        food.radius,
+        food.bite_rate,
+        if food.is_available() { "" } else { " (none)" }
+    );
+    println!(
+        "  modulation vision x{:.2} | odour x{:.2} | background x{:.2}",
+        modulation.vision_gain, modulation.odour_gain, modulation.background_gain
+    );
+    println!(
+        "  hunger +{:.3}/s (+{:.3} active) | energy {:.3}/s (+{:.3} active) | rest at {:.2}",
+        config.hunger_rate_per_s,
+        config.activity_hunger_rate_per_s,
+        config.energy_drain_per_s,
+        config.activity_energy_drain_per_s,
+        config.rest_enter_energy
+    );
+}
+
+fn print_survival(organism: &Organism) {
+    let survival = &organism.survival;
+    let config = survival.config();
+    let modulation = survival.modulation();
+    println!("survival");
+    println!("--------");
+    println!(
+        "hunger {:.2} (from {:.2}) | energy {:.2} (from {:.2}) | gut {:.2} | {}",
+        survival.hunger,
+        config.initial_hunger,
+        survival.energy,
+        config.initial_energy,
+        survival.gut,
+        if survival.resting { "resting" } else { "awake" }
+    );
+    println!(
+        "food eaten {:.2} units | food left {:.2} | rest {:.1} s",
+        survival.food_eaten, organism.food.amount, survival.rest_time_s
+    );
+    println!(
+        "modulation vision x{:.2} | odour x{:.2} | background x{:.2}",
+        modulation.vision_gain, modulation.odour_gain, modulation.background_gain
+    );
 }
 
 fn parse_args() -> Result<Option<DemoConfig>, Box<dyn Error>> {
@@ -265,6 +338,15 @@ fn parse_args() -> Result<Option<DemoConfig>, Box<dyn Error>> {
                 }
                 config.speed = Some(value);
             }
+            "--food" => {
+                let value: f32 = args.next().ok_or("--food needs an amount")?.parse()?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err("--food must be a finite non-negative amount".into());
+                }
+                config.food_amount = value;
+            }
+            "--no-food" => config.food_amount = 0.0,
+            "--food-at-light" => config.food_at_light = true,
             other => return Err(format!("unknown argument '{other}' (try --help)").into()),
         }
     }
@@ -273,7 +355,7 @@ fn parse_args() -> Result<Option<DemoConfig>, Box<dyn Error>> {
 
 fn print_help() {
     println!(concat!(
-        "Desktop Fly — phase 3 organism demo\n",
+        "Desktop Fly — phase 4 organism demo\n",
         "\n",
         "Usage: fly-organism [OPTIONS]\n",
         "\n",
@@ -288,6 +370,9 @@ fn print_help() {
         "  --speed <X>          live speed in simulated seconds per wall second;\n",
         "                       0 = as fast as possible (default: 1.0 with live)\n",
         "  --refresh-ms <MS>    live refresh period in wall milliseconds (default 50)\n",
+        "  --food <UNITS>       food in the patch (default 12.0; 0 = none)\n",
+        "  --no-food            remove the food patch\n",
+        "  --food-at-light      put the food patch at the light source\n",
         "  -h, --help           show this help\n",
         "\n",
         "The live dashboard needs ANSI cursor control (Windows Terminal, VS Code,\n",
@@ -295,7 +380,8 @@ fn print_help() {
         "the terminal looks ANSI-capable. Use --no-live in a plain console.\n",
         "\n",
         "Sensors are synthetic receptor currents. Movement comes only from\n",
-        "filtered motor-neuron activity; no path is scripted."
+        "filtered motor-neuron activity; no path is scripted. Hunger and energy\n",
+        "change receptor gain and background drive; they do not set motor rates."
     ));
 }
 
@@ -415,10 +501,28 @@ impl LiveView {
         push_live_line(
             &mut out,
             &format!(
-                "path {:.1} | net {:.1} | {:.0} spikes/s",
+                "hunger {:.2} | energy {:.2} | gut {:.2} | {} | food {:.1}",
+                organism.survival.hunger,
+                organism.survival.energy,
+                organism.survival.gut,
+                if organism.survival.resting {
+                    "resting"
+                } else {
+                    "awake"
+                },
+                organism.food.amount
+            ),
+        );
+        push_live_line(
+            &mut out,
+            &format!(
+                "path {:.1} | net {:.1} | {:.0} spikes/s | gain v{:.2} o{:.2} b{:.2}",
                 body.distance_travelled,
                 body.x.hypot(body.y),
-                spike_rate
+                spike_rate,
+                organism.last_modulation.vision_gain,
+                organism.last_modulation.odour_gain,
+                organism.last_modulation.background_gain
             ),
         );
 

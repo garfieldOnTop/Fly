@@ -178,8 +178,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     println!("\nNotes");
     println!("-----");
-    println!("• This is the phase 2 neural circuit, not yet a fly.");
-    println!("• The body, senses, metabolism, world, and desktop shell are later phases.");
+    println!("• This is the phase 2 neural circuit demo, not the whole fly.");
+    println!("• See fly-organism for the body, senses, and survival loop.");
+    println!("• The full world, learning, and desktop shell are later phases.");
     println!("• All activity is produced by the network; the stimulus only injects current.");
     println!("• Group sizes and in-degree stay comparable as the circuit scales.");
     println!("• Use `brain-stability` for the multi-seed stability sweep.");

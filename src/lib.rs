@@ -1,8 +1,9 @@
 //! # Desktop Fly
 //!
 //! A biologically inspired digital organism. This crate is being built in
-//! phases. Phases 1–2 provide the neural substrate; **phase 3 adds the body,
-//! receptors, and closed sensorimotor loop**:
+//! phases. Phases 1–2 provide the neural substrate; phase 3 adds the body,
+//! receptors, and closed sensorimotor loop; **phase 4 adds slow survival
+//! physiology**:
 //!
 //! * leaky integrate-and-fire (LIF) neurons,
 //! * sparse, delay-aware synapses,
@@ -10,11 +11,12 @@
 //! * spike-timing-dependent plasticity (STDP),
 //! * a scalable receptor/local/inhibitory/motor circuit,
 //! * vision, odour, and touch receptor encoders,
-//! * filtered motor readout and 2D body physics.
+//! * filtered motor readout and 2D body physics,
+//! * hunger, energy, feeding, rest, and metabolism as input-side modulation.
 //!
-//! The neural engine and body have no dependency on rendering, Windows, or any
-//! other platform code. The desktop shell, environment, and survival systems
-//! are added in later phases and are intentionally absent here.
+//! The neural engine, body, and survival layer have no dependency on rendering,
+//! Windows, or any other platform code. The desktop shell, world, and learning
+//! systems are added in later phases and are intentionally absent here.
 //!
 //! ## Scientific honesty
 //!
@@ -42,6 +44,7 @@ pub mod monitoring;
 pub mod organism;
 pub mod rng;
 pub mod senses;
+pub mod survival;
 
 pub use body::{wrap_angle, Body, BodyConfig, MotorDrive, MotorRates};
 pub use brain::learning::{LearningConfig, LearningStats};
@@ -64,3 +67,4 @@ pub use rng::Rng;
 pub use senses::{
     receptor_currents, sample_scene, ReceptorCurrents, SenseConfig, SensorFrame, SensoryScene,
 };
+pub use survival::{FoodPatch, SurvivalConfig, SurvivalModulation, SurvivalState};

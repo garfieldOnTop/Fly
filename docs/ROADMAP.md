@@ -107,24 +107,52 @@ Acceptance evidence:
 Known phase-3 limitations:
 
 - Ground locomotion only; flying, altitude, take-off, and landing are TODO.
-- The scene is a placeholder: no world, food, obstacle, or collision.
+- The scene is a placeholder: no world, distributed food, obstacle, or
+  collision. Phase 4 adds one contact food patch.
 - Vision is two intensity channels, not an image; odour is one concentration;
   touch is a proximity surface.
 - The lateralised visual pathway is hand-wired, not learned.
 - The body is a point mass with drag, not articulated biomechanics.
-- No hunger, energy, rest, reward, or memory yet.
+- No hunger, energy, or rest in phase 3; these are added in phase 4.
 - The motor pools are fixed at three; flight/feeding/rest pools come later.
 - Sprite animation is phase 7.
 
-## Phase 4 — Survival
+## Phase 4 — Survival (complete)
 
-- Hunger rises over time and falls with feeding.
-- Energy drains with activity and recovers with rest.
-- Sleep/rest states and recovery.
-- Metabolism processes food.
-- Internal state modulates sensory gain, background drive, or neuromodulation,
-  providing input to the brain rather than overriding it.
-- Tests for need dynamics and feeding.
+Deliverables:
+
+- [x] Hunger rises over time and with activity, and falls with feeding.
+- [x] Energy drains with activity and recovers during rest.
+- [x] Rest/sleep state with hysteresis and recovery.
+- [x] Metabolism converts gut contents into energy over time.
+- [x] Internal state modulates receptor gain and background drive, providing
+      input to the brain rather than overriding motor commands.
+- [x] A placeholder food patch that depletes on contact.
+- [x] Tests for need dynamics, rest hysteresis, digestion, feeding, and
+      modulation.
+- [x] Live and final reporting for hunger, energy, gut, rest, food, and gains.
+- [x] Documentation of scope, equations, tuning, and deferred features.
+
+Acceptance evidence:
+
+- `cargo test` passes (80 tests: 65 unit + 2 binary + 13 integration).
+- `cargo clippy --all-targets -- -D warnings` is clean.
+- Hunger and energy respond to activity and rest, and feeding lowers hunger.
+- Food is consumed only inside the patch radius and is processed through the gut.
+- Survival state changes receptor gain and background drive; a test pins that it
+  does not write `last_rates` or `last_drive`.
+- 60 s with `--food-at-light` eats about 10.35 of 12 units and reaches hunger 0.
+- 180 s with `--no-food` enters rest for about 24 s and ends awake at energy 0.58.
+- The phase-3 closed-loop steering still works with survival active.
+
+Known phase-4 limitations:
+
+- One placeholder patch, no distributed or regrowing food.
+- One nutrient type; no water, toxins, or food quality.
+- Rest is a binary homeostatic state, not sleep staging or circadian rhythm.
+- Hunger and energy are scalar and identical across individuals.
+- No feeding motor pool, mouth biomechanics, or learned food-seeking.
+- Reward learning and food memory are phase 5; persistence is phase 7.
 
 ## Phase 5 — Learning and memory
 

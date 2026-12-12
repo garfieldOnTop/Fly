@@ -3,13 +3,14 @@
 One autonomous, biologically inspired digital fruit fly that will live on the
 Windows desktop.
 
-> **Status: Phase 3 complete — organism.**
+> **Status: Phase 4 complete — survival.**
 > The repository contains a working spiking neural network with a reusable
-> 100 / 1,000 / 10,000-neuron circuit (phases 1–2), plus a physical 2D body,
+> 100 / 1,000 / 10,000-neuron circuit (phases 1–2), a physical 2D body,
 > receptor encoders for vision, odour, and touch, a filtered motor readout, and
-> a deterministic closed sensorimotor loop (phase 3).
-> There is **no desktop overlay, world, survival system, or learning yet**. Those
-> are later phases and are marked as TODO below.
+> a deterministic closed sensorimotor loop (phase 3), plus hunger, energy,
+> feeding, rest, and metabolism (phase 4).
+> There is **no desktop overlay, full world, reward learning, or memory yet**.
+> Those are later phases and are marked as TODO below.
 
 This is a biologically *inspired* simulation, not a complete biological fly,
 not a claim of insect cognition, and not proof of consciousness. The neuron and
@@ -48,8 +49,13 @@ See [Scientific honesty](#scientific-honesty).
   turn commands. Vision is wired laterally so a light on one side biases a turn
   toward it through the network.
 - **Closed-loop demo** (`fly-organism`) that walks the fly around the scene from
-  sensor input alone, with a live terminal dashboard (path, sensors, motor rates)
-  and a final ASCII path plot with per-group statistics.
+  sensor input alone, with a live terminal dashboard (path, sensors, motor rates,
+  hunger, energy) and a final ASCII path plot with per-group statistics.
+- **Survival physiology** — hunger rises over time and with activity, energy
+  drains with movement and recovers during rest, food is ingested on contact and
+  processed through the gut, and rest has hysteresis. These states modulate
+  receptor gain and background drive; they do not set motor rates or move the
+  body.
 - **Group-level inspection** — per-group firing rates, active-neuron counts,
   mean voltage, outgoing weight, a group-to-group connectivity matrix, weight
   distributions, and binned activity traces.
@@ -58,11 +64,13 @@ See [Scientific honesty](#scientific-honesty).
 - **Multi-seed stability sweep** (`brain-stability`) with explicit pass/fail
   criteria for silence, hyperactivity, inactivity, and weight collapse.
 - **10,000-neuron / 500,000-synapse benchmark** with timing and memory report.
-- **68 automated tests** covering LIF integration, firing/reset/refractory,
+- **80 automated tests** covering LIF integration, firing/reset/refractory,
   synaptic sign, delay timing, current decay, STDP order and bounds, CSR wiring,
   RNG determinism, validation errors, circuit scaling, body integration, sensor
-  encoding, motor decoding, closed-loop steering, and live path rendering.
-- **Zero external crate dependencies** in phases 1–3. Dependencies will be
+  encoding, motor decoding, closed-loop steering, live path rendering, hunger
+  and energy dynamics, resting hysteresis, digestion, feeding, and survival
+  modulation.
+- **Zero external crate dependencies** in phases 1–4. Dependencies will be
   added only when a phase needs them.
 - **No `unsafe` code** (`#![forbid(unsafe_code)]`).
 
@@ -74,10 +82,11 @@ These are TODO, not hidden or faked:
 | --- | --- |
 | Ground locomotion (forward speed, turning) | Implemented in phase 3 |
 | Flying, altitude, take-off, landing | TODO — later phase |
-| Feeding, resting, sleep, hunger, energy | TODO — phase 4 |
+| Hunger, energy, rest, feeding, metabolism | Implemented in phase 4 |
+| Full sleep architecture / circadian rhythm | TODO — later phase |
 | Real vision and olfaction (images, diffusion) | TODO — phase 6 |
 | Collision detection, obstacles, surfaces | TODO — phase 6 |
-| World, food, lighting | TODO — phase 6 |
+| World, distributed food, lighting | TODO — phase 6; phase 4 has one placeholder food patch |
 | Reward learning, spatial/associative memory | TODO — phase 5 |
 | Transparent desktop window, click-through, startup | TODO — phase 7 |
 | Persistence and versioned saves | TODO — phase 7 |
@@ -85,9 +94,9 @@ These are TODO, not hidden or faked:
 | Rayon parallelism, GPU rendering, optimizations | TODO — phase 8 |
 | Fly sprite assets and animation | TODO — phase 7 |
 
-The neural engine, body, and receptors have **no rendering or Windows
-dependency**. They can be tested headlessly and embedded in the later desktop
-shell.
+The neural engine, body, receptors, and survival layer have **no rendering or
+Windows dependency**. They can be tested headlessly and embedded in the later
+desktop shell.
 
 ---
 
@@ -138,9 +147,11 @@ cargo run --release --bin fly-organism -- --neurons 10000 --duration 20
 The organism demo runs the closed sensorimotor loop: the fly samples a
 placeholder scene (light, odour, touch surface), receptor neurons inject current
 into the spiking network, filtered motor spikes drive forward/turn commands, and
-the 2D body integrates them. It prints body state, group activity, sensor and
-motor means, connectivity, and an ASCII path plot. Use `--no-plasticity` to
-confirm the walk does not depend on learning.
+the 2D body integrates them. Hunger and energy change receptor gain and
+background drive; feeding happens only on contact with the placeholder food
+patch. It prints body state, survival state, group activity, sensor and motor
+means, connectivity, and an ASCII path plot. Use `--no-plasticity` to confirm the
+walk does not depend on learning.
 
 In an ANSI-capable terminal (Windows Terminal, VS Code, Git Bash) it opens a
 live dashboard and throttles to real time so you can watch the fly move:
@@ -148,6 +159,8 @@ live dashboard and throttles to real time so you can watch the fly move:
 ```text
 cargo run --release --bin fly-organism -- --duration 60
 cargo run --release --bin fly-organism -- --duration 60 --speed 4
+cargo run --release --bin fly-organism -- --duration 60 --food-at-light
+cargo run --release --bin fly-organism -- --duration 180 --no-food
 cargo run --release --bin fly-organism -- --duration 20 --no-live
 cargo run --release --bin fly-organism -- --duration 20 --live --speed 0
 ```
@@ -159,6 +172,10 @@ cargo run --release --bin fly-organism -- --duration 20 --live --speed 0
 - `--refresh-ms` changes the dashboard refresh period.
 - The final report separates wall time from engine time, so a throttled live run
   still shows the network's real steps/s and real-time factor.
+- The default food patch sits at the odour source. `--food-at-light` puts it at
+  the light so the fly reaches it, `--food <UNITS>` changes its size, and
+  `--no-food` removes it. A long run without food drains energy and enters the
+  rest state; feeding sates hunger and restores energy through digestion.
 
 ### Stability sweep
 
@@ -225,6 +242,9 @@ decisions, and limitations.
 ## How the organism works (short version)
 
 ```text
+hunger / energy / rest ──► receptor gain + background drive
+              │
+              ▼
 placeholder scene (light, odour, touch)
               │
               ▼
@@ -239,13 +259,16 @@ placeholder scene (light, odour, touch)
               ▼
    2D body physics (speed, turn rate, position)
               │
-              └── body pose feeds the next sensor sample
+              ├── body pose feeds the next sensor sample
+              └── movement activity feeds hunger / energy / rest
 ```
 
-Each 0.25 ms step samples the scene at the body pose, applies receptor currents,
-steps the network, filters motor spikes, decodes the drive, and integrates the
-body. Motor spikes are the only source of movement; there is no scripted path and
-no direct sensor-to-body shortcut.
+Each 0.25 ms step applies survival gain, samples the scene at the body pose,
+injects receptor currents, steps the network, filters motor spikes, decodes the
+drive, and integrates the body. Feeding requires contact with the food patch;
+digestion, hunger, energy, and rest then update from this step's activity. Motor
+spikes are the only source of movement; there is no scripted path, no direct
+sensor-to-body shortcut, and no survival-to-motor shortcut.
 
 ## Project layout
 
@@ -256,6 +279,7 @@ src/
   circuit.rs              reusable three-group circuit, drive, group scaling
   body.rs                 2D body physics and motor drive integration
   senses.rs               receptor encoders and placeholder scene
+  survival.rs             hunger, energy, feeding, rest, metabolism
   organism.rs             nine-group organism, motor readout, closed loop
   monitoring.rs           snapshots, connectivity, weights, activity traces
   rng.rs                  deterministic xorshift64* RNG
@@ -268,7 +292,7 @@ src/
   bin/
     brain_bench.rs        10k-neuron / 500k-synapse benchmark
     stability.rs          multi-seed stability sweep
-    organism.rs           phase-3 closed-loop organism demo
+    organism.rs           closed-loop organism and survival demo
 tests/
   neural_network.rs       public-API behavioural specification
 docs/
@@ -288,12 +312,14 @@ release build, single thread):
 | 1,000 neurons, 21,120 synapses | ~110k–130k steps/s, ~30× real time |
 | 10,000 neurons, 211,994 synapses (phase 2 circuit) | ~8k–9k steps/s, ~2× real time |
 | 10,000 neurons, 500,000 synapses (dense phase 1 benchmark) | ~0.062 ms/step, ~16.2k steps/s, ~4.1× real time |
-| 100-neuron organism, 16.1k synapses | ~857k steps/s, ~214× real time, 0.07 MiB |
-| 1,000-neuron organism, 16.1k synapses | ~160k–185k steps/s, ~40–46× real time, 0.67 MiB |
-| 10,000-neuron organism, 158.4k synapses | ~15k steps/s, ~3.7× real time, 8.24 MiB |
+| 100-neuron organism, 16.1k synapses | ~875k steps/s, ~219× real time, 0.07 MiB |
+| 1,000-neuron organism, 16.1k synapses | ~165k–172k steps/s, ~41–43× real time, 0.67 MiB |
+| 10,000-neuron organism, 158.4k synapses | ~12k steps/s, ~3.0× real time, 8.24 MiB |
 
-The organism rows include sensor sampling, the closed-loop body update, and
-STDP. The 10,000-neuron circuit row is a sparsely wired circuit with the same
+The organism rows include sensor sampling, survival updates, the closed-loop
+body update, and STDP. Survival arithmetic is a handful of scalar operations per
+step, but it has not been profiled separately; phase 8 will do that. The
+10,000-neuron circuit row is a sparsely wired circuit with the same
 expected in-degree as the 100-neuron reference, not the 500k-synapse stress
 benchmark. Both are useful: one answers “does the circuit scale?”, the other
 answers “how fast is the engine at the upper synapse target?”. Details and
@@ -314,10 +340,16 @@ is far from exhausted. GPU acceleration is not used or needed yet.
 - Synaptic delays are whole simulation steps.
 - The circuit's sensory drive is an **input to the network**, not a scripted
   behaviour. There is no scripted walking, food seeking, or "AI".
-- The phase-3 senses are **synthetic receptor currents** from a placeholder
-  scene. There are no images, no odour diffusion, and no object recognition.
+- The senses are **synthetic receptor currents** from a placeholder scene. There
+  are no images, no odour diffusion, and no object recognition.
 - The motor readout is a **filtered spike-rate decode**, not a muscle,
   biomechanical wing model, or flight aerodynamics.
+- Survival is a **reduced physiological model**, not a metabolic or
+  endocrine simulation. Hunger and energy are scalar state variables; feeding is
+  contact with one placeholder patch; rest is a homeostatic state with
+  hysteresis, not a full sleep architecture. Survival changes receptor gain and
+  background drive, so the brain still decides what to do; it never writes a
+  motor command.
 - The lateralised visual wiring is **hand-designed**, not learned. It is a
   reflex-like sensorimotor pathway, and its exact strengths are tuning choices.
 - Body physics is a **point mass with linear/angular drag**, not articulated
@@ -340,7 +372,7 @@ is far from exhausted. GPU acceleration is not used or needed yet.
   proportions and in-degree scaling, group-level inspection, multi-seed
   stability sweep, 10k multi-minute validation, tuning notes, docs.
 - [x] **Phase 3 — Organism:** body model, 2D movement, motor readout, senses.
-- [ ] **Phase 4 — Survival:** hunger, energy, feeding, rest/sleep, metabolism.
+- [x] **Phase 4 — Survival:** hunger, energy, feeding, rest/sleep, metabolism.
 - [ ] **Phase 5 — Learning:** reward modulation, spatial and food memory,
   associative learning, behavioural adaptation.
 - [ ] **Phase 6 — Environment:** world, food, obstacles, surfaces, light,
@@ -350,9 +382,8 @@ is far from exhausted. GPU acceleration is not used or needed yet.
 - [ ] **Phase 8 — Optimization:** profiling, long-run stability, memory and
   rendering optimisation.
 
-Phase 2 and phase 3 are complete. Their acceptance evidence, tuning
-assumptions, and open limitations are recorded in
-[docs/ROADMAP.md](docs/ROADMAP.md).
+Phases 2–4 are complete. Their acceptance evidence, tuning assumptions, and open
+limitations are recorded in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Documentation
 
