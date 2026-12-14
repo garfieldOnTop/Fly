@@ -1,24 +1,13 @@
 //! Receptor encoding for the organism.
 //!
 //! The fly has four receptor pools: left and right vision, odour, and touch.
-//! A [`SensorFrame`] holds normalised sensory intensity, [`receptor_currents`]
-//! turns that frame into currents, and [`sample_scene`] derives a frame from a
-//! tiny placeholder scene so the demo can run closed-loop.
+//! A [`SensorFrame`] holds normalised sensory intensity, and
+//! [`receptor_currents`] turns that frame into one-step currents.
 //!
-//! This is receptor encoding, not perception. There is no image, no odour
-//! diffusion model, and no object recognition. The phase-6 environment will
-//! replace the placeholder scene with a real world.
-
-use crate::body::wrap_angle;
-
-/// Angular offset of each eye from the heading, in radians.
-const EYE_OFFSET: f32 = 0.45;
-/// Width of each eye's angular response, in radians.
-const EYE_SPREAD: f32 = 0.55;
-/// Distance at which light attenuation halves, in world units.
-const LIGHT_SCALE: f64 = 400.0;
-/// Distance at which odour concentration falls by `1/e`, in world units.
-const ODOUR_SCALE: f64 = 250.0;
+//! This module is only the encoder. The phase-6 [`crate::world::World`] samples
+//! light, food odour, and touch proximity from the environment and produces the
+//! frame. This is receptor encoding, not perception: there is no image, no odour
+//! diffusion model, and no object recognition.
 
 /// Normalised receptor intensity. Every field is in `[0, 1]` after clamping.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -129,80 +118,6 @@ pub fn receptor_currents(frame: &SensorFrame, config: &SenseConfig) -> ReceptorC
     }
 }
 
-/// A deliberately small sensory scene used by the demo.
-///
-/// It is not the phase-6 world: there is no food, no obstacle collision, and
-/// no diffusion. It only gives the receptors something to measure while the
-/// body moves.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SensoryScene {
-    /// Light-source position `[x, y]`.
-    pub light: [f64; 2],
-    /// Light intensity at the source, normally in `[0, 1]`.
-    pub light_intensity: f32,
-    /// Odour-source position `[x, y]`.
-    pub odour: [f64; 2],
-    /// Odour intensity at the source, normally in `[0, 1]`.
-    pub odour_intensity: f32,
-    /// x coordinate of a vertical touch surface.
-    pub touch_x: f64,
-    /// Distance over which the touch surface is felt.
-    pub touch_range: f64,
-}
-
-impl Default for SensoryScene {
-    fn default() -> Self {
-        Self {
-            light: [250.0, 180.0],
-            light_intensity: 1.0,
-            odour: [-200.0, 220.0],
-            odour_intensity: 0.9,
-            touch_x: 400.0,
-            touch_range: 80.0,
-        }
-    }
-}
-
-/// Sample the scene from a body pose.
-pub fn sample_scene(scene: &SensoryScene, position: [f64; 2], heading: f32) -> SensorFrame {
-    let [x, y] = position;
-
-    let light_dx = scene.light[0] - x;
-    let light_dy = scene.light[1] - y;
-    let light_distance = light_dx.hypot(light_dy);
-    let light_angle = light_dy.atan2(light_dx) as f32;
-    let relative_light = wrap_angle(light_angle - heading);
-    let light_attenuation = 1.0 / (1.0 + light_distance / LIGHT_SCALE);
-    let light_intensity = clamp_unit(scene.light_intensity * light_attenuation as f32);
-    let vision_left = light_intensity * eye_response(relative_light, EYE_OFFSET);
-    let vision_right = light_intensity * eye_response(relative_light, -EYE_OFFSET);
-
-    let odour_dx = scene.odour[0] - x;
-    let odour_dy = scene.odour[1] - y;
-    let odour_distance = odour_dx.hypot(odour_dy);
-    let odour = clamp_unit(scene.odour_intensity * (-(odour_distance / ODOUR_SCALE) as f32).exp());
-
-    let gap = (scene.touch_x - x).max(0.0);
-    let touch = if scene.touch_range <= 0.0 {
-        0.0
-    } else {
-        clamp_unit((1.0 - gap / scene.touch_range) as f32)
-    };
-
-    SensorFrame {
-        vision_left,
-        vision_right,
-        odour,
-        touch,
-    }
-    .clamped()
-}
-
-fn eye_response(relative_angle: f32, eye_offset: f32) -> f32 {
-    let delta = wrap_angle(relative_angle - eye_offset);
-    (-(delta * delta) / (2.0 * EYE_SPREAD * EYE_SPREAD)).exp()
-}
-
 fn clamp_unit(value: f32) -> f32 {
     if value.is_finite() {
         value.clamp(0.0, 1.0)
@@ -245,59 +160,13 @@ mod tests {
     }
 
     #[test]
-    fn a_light_on_the_left_excites_the_left_eye_more() {
-        let scene = SensoryScene {
-            light: [200.0, 80.0],
-            ..SensoryScene::default()
-        };
-        let frame = sample_scene(&scene, [0.0, 0.0], 0.0);
-        assert!(frame.vision_left > frame.vision_right);
-        assert!(frame.vision_asymmetry() > 0.0);
-
-        let scene = SensoryScene {
-            light: [200.0, -80.0],
-            ..SensoryScene::default()
-        };
-        let frame = sample_scene(&scene, [0.0, 0.0], 0.0);
-        assert!(frame.vision_right > frame.vision_left);
-        assert!(frame.vision_asymmetry() < 0.0);
-    }
-
-    #[test]
-    fn vision_and_odour_attenuate_with_distance() {
-        let scene = SensoryScene::default();
-        let near = sample_scene(&scene, [200.0, 150.0], 0.0);
-        let far = sample_scene(&scene, [-1000.0, -1000.0], 0.0);
-        assert!(near.vision_mean() > far.vision_mean());
-        assert!(near.odour > far.odour);
-    }
-
-    #[test]
-    fn touch_rises_near_the_surface() {
-        let scene = SensoryScene::default();
-        let far = sample_scene(&scene, [0.0, 0.0], 0.0);
-        let near = sample_scene(&scene, [scene.touch_x - 10.0, 0.0], 0.0);
-        let past = sample_scene(&scene, [scene.touch_x + 10.0, 0.0], 0.0);
-        assert_eq!(far.touch, 0.0);
-        assert!(near.touch > 0.0);
-        assert_eq!(past.touch, 1.0);
-    }
-
-    #[test]
-    fn scene_frames_stay_in_the_unit_interval() {
-        let scene = SensoryScene {
-            light_intensity: 100.0,
-            odour_intensity: 100.0,
-            ..SensoryScene::default()
-        };
-        let frame = sample_scene(&scene, [0.0, 0.0], 0.0);
-        for value in [
-            frame.vision_left,
-            frame.vision_right,
-            frame.odour,
-            frame.touch,
-        ] {
-            assert!((0.0..=1.0).contains(&value));
-        }
+    fn invalid_sense_config_is_rejected() {
+        let mut config = SenseConfig::default();
+        assert!(config.validate().is_ok());
+        config.vision_gain_mv = -1.0;
+        assert!(config.validate().is_err());
+        config = SenseConfig::default();
+        config.odour_gain_mv = f32::NAN;
+        assert!(config.validate().is_err());
     }
 }

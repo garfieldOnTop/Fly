@@ -1,4 +1,4 @@
-# Benchmarks — Phases 1–5
+# Benchmarks — Phases 1–6
 
 These are engineering measurements of the neural engine, not biological claims
 and not a guarantee for other machines. Re-run them on the machine that matters.
@@ -33,6 +33,9 @@ cargo run --release --bin fly-organism -- --neurons 1000 --duration 20 --no-plas
 cargo run --release --bin fly-organism -- --neurons 1000 --duration 60 --food-at-light
 cargo run --release --bin fly-organism -- --neurons 1000 --duration 60 --food-at-light --no-reward
 cargo run --release --bin fly-organism -- --neurons 1000 --duration 60 --food-at-light --no-memory
+cargo run --release --bin fly-organism -- --neurons 1000 --duration 60
+cargo run --release --bin fly-organism -- --neurons 1000 --duration 60 --no-food
+cargo run --release --bin fly-organism -- --neurons 1000 --duration 180 --no-food
 cargo run --release --bin fly-conditioning
 cargo run --release --bin fly-conditioning -- --trials 12 --train-steps 20
 ```
@@ -52,9 +55,10 @@ The stability sweep builds the phase-2 three-group circuit, applies tonic and
 Poisson drive, stimulates for 2 s every 10 s, and checks silence,
 hyperactivity, active fraction, and weight drift.
 
-The organism runs the phase-3 nine-group circuit closed-loop: sensor sampling,
-receptor currents, network step, motor filtering, and body integration all occur
-inside the timed loop.
+The organism runs the nine-group circuit closed-loop: world sampling, receptor
+currents, network step, motor filtering, body integration, collision, feeding,
+survival, reward, and memory all occur inside or around the timed loop. The timed
+region is `organism.step`; terminal rendering is outside it.
 
 ## Results — default 10,000 neurons / 500,000 synapses
 
@@ -331,6 +335,43 @@ and probe bookkeeping; it runs in well under a second of engine time on the
 reference machine. It is a teaching/demonstration program, not a throughput
 benchmark.
 
+## Results — phase-6 world
+
+Phase-6 runs replace the placeholder scene with a bounded world. Each step now
+samples light with obstacle occlusion, sums odour from live food sources, computes
+touch proximity, resolves collision, feeds from every source in contact, and
+regrows food. These operations do not add RNG draws.
+
+Representative 1,000-neuron, seed 42 runs with the closed-loop demo:
+
+| Run | Result |
+| --- | --- |
+| 20 s, default | no food eaten, 115k–177k steps/s (29–44× real time) |
+| 60 s, default | no food eaten, 14.98 of 20 capacity left after regrowth, 150k–179k steps/s (38–45×) |
+| 60 s, `--food-at-light` | 14.67 units eaten, memory `(246, 173)` strength 1.00, 27,789,958 rewarded updates, 78k–146k steps/s (20–37×) |
+| 60 s, `--food-at-light --no-reward` | 14.71 units eaten, reward trace 0.000, last reward 0.0000, 0 rewarded updates, memory strength 1.00, recall L 8.32 / R 0.52 mV |
+| 60 s, `--no-food` | no sources, 0 units eaten, energy 0.34, rest 0 s, 108k–183k steps/s (27–46×) |
+| 180 s, `--no-food` | rest 24.0 s, energy 0.55, no phantom memory, 145k–186k steps/s (36–47×) |
+
+The default world starts with 12 food units and 20 units of capacity. Over 60 s
+without contact the sources regrow toward capacity, so the "food left 14.98" row
+is larger than the starting amount. `--no-food` clears the sources entirely, which
+is why regrowth cannot reintroduce food.
+
+The `--food-at-light` cluster places the three sources in an 8-unit ring around
+the first light; the remembered position is therefore near, but not exactly at,
+the light. The `--no-reward` report now counts only reward the network actually
+applied, so it shows a zero applied reward while still forming a memory. The
+conditioning demo uses `WorldConfig::empty()` and its results are unchanged from
+phase 5: final odour response 103.981 Hz vs 100.182 Hz and direct odour → forward
+weight 13.159 mV vs 11.768 mV.
+
+The world adds small per-step loops over lights, food sources, obstacles, and
+surfaces. At the default counts these are negligible against the spiking network;
+the observed 20–47× real-time range overlaps the phase-5 range and varies by tens
+of percent between sessions on this machine. Larger worlds would need spatial
+indexing, which is not implemented.
+
 ## Target check
 
 The brief's initial goals include 10,000 neurons, 250k–500k synapses, 30–60
@@ -363,13 +404,16 @@ Phase 8 will profile the whole application once the overlay exists.
 - `f32` operations and `exp` calls can differ slightly across platforms.
 - Timing 5,000 steps (1.25 s simulated) is enough for phase 1 but not a
   substitute for long-duration profiling.
-- The organism scene is a placeholder. Its path is a demonstration that the
-  loop works, not evidence of navigation or insect cognition. Phase 5 adds
-  reduced reward learning and memory, but the conditioning probe is noisy and
+- The organism world is a reduced 2D environment. Its path is a demonstration that
+  the loop works, not evidence of navigation or insect cognition. Phase 6 adds
+  lights, distributed food, obstacles, surfaces, and collision, but still no
+  images, odour diffusion, articulated biomechanics, or desktop rendering. Phase 5
+  adds reduced reward learning and memory, but the conditioning probe is noisy and
   does not establish insect-like associative cognition.
-- Organism wall time includes sensor sampling, survival updates, motor filtering,
-  body integration, reward-trace decay, memory recall, and memory maintenance, so
-  it is not directly comparable to the raw network benchmark.
+- Organism wall time includes world sampling (light, odour, touch), collision,
+  food depletion and regrowth, survival updates, motor filtering, body
+  integration, reward-trace decay, memory recall, and memory maintenance, so it is
+  not directly comparable to the raw network benchmark.
 - A live dashboard run throttles to real time by default, so its wall clock says
   nothing about throughput. The demo's final report prints engine time
   separately, measured only around `organism.step`, and derives steps/s and the

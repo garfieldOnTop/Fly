@@ -1,13 +1,13 @@
-# Architecture — Phases 1–5
+# Architecture — Phases 1–6
 
 This document explains what is implemented, why it is built this way, and where
 the model stops being biological. It is the engineering companion to the code.
 
 ## 1. Scope
 
-Phases 1–5 provide a headless spiking neural network, a reusable circuit, a
-closed sensorimotor organism, slow survival physiology, and reduced learning and
-memory:
+Phases 1–6 provide a headless spiking neural network, a reusable circuit, a
+closed sensorimotor organism, slow survival physiology, reduced learning and
+memory, and a navigable 2D world:
 
 - leaky integrate-and-fire (LIF) neurons,
 - delayed excitatory and inhibitory synapses,
@@ -19,12 +19,14 @@ memory:
 - filtered motor readout and 2D body physics,
 - hunger, energy, feeding, rest, and metabolism as input-side modulation,
 - one remembered food position whose recall biases visual receptor input,
+- a bounded world with lights, distributed regrowing food, solid obstacles,
+  non-solid surfaces, occlusion, touch, and collision,
 - deterministic simulation, group-level inspection, and stability tooling.
 
-It does **not** contain a full world, distributed food, obstacles, a renderer, a
-Windows overlay, persistence, or a dashboard. Those arrive in later phases. The
-neural engine, body, senses, survival layer, and memory form a standalone library
-(`src/lib.rs`) with no platform code.
+It does **not** contain a renderer, a Windows overlay, persistence, or a
+dashboard. Those arrive in later phases. The neural engine, body, senses,
+survival layer, memory, and world form a standalone library (`src/lib.rs`) with
+no platform code.
 
 ## 2. Layering
 
@@ -32,7 +34,7 @@ neural engine, body, senses, survival layer, and memory form a standalone librar
 binaries (main.rs, brain_bench.rs, stability.rs, organism.rs, conditioning.rs)
             │
             ▼
-organism (senses → spiking network → motor readout → body)
+organism (world → senses → spiking network → motor readout → body)
    │        │                         │
    │        ▼                         ▼
    │  circuit (groups, wiring, drive)   monitoring (read-only snapshots)
@@ -47,15 +49,16 @@ organism (senses → spiking network → motor readout → body)
    │     ▼
    │  rng (deterministic xorshift64*)
    ▼
+world    (bounds, lights, food, obstacles, surfaces, collision, snapshots)
 survival (hunger, energy, feeding, rest, metabolism)
 memory   (remembered food position, decay, consolidation, recall)
 ```
 
 The dependency direction is one-way. `network` knows about neurons, synapses,
 plasticity, learning, and the reward trace; `circuit`, `organism`, and `memory`
-drive the network; `body`, `senses`, `survival`, and `memory` are small leaf
-models; `monitoring` only reads the network. None of them know about rendering or
-Windows.
+drive the network; `body`, `senses`, `world`, `survival`, and `memory` are small
+leaf models; `monitoring` only reads the network. None of them know about
+rendering or Windows.
 
 ## 3. Units and conventions
 
@@ -352,9 +355,9 @@ Groups and synapses are validated at construction, not at simulation time.
 
 ## 11. Testing strategy
 
-`cargo test` runs 95 tests:
+`cargo test` runs 108 tests:
 
-**Unit tests (76)** cover:
+**Unit tests (89)** cover:
 
 - neuron parameter validation and rheobase,
 - exact single-pulse PSP peak (including equal time constants),
@@ -369,16 +372,19 @@ Groups and synapses are validated at construction, not at simulation time.
 - motor filtering, pool normalisation, threshold decoding, and turn sign,
 - organism group coverage, determinism, receptor routing, motor-driven motion,
   closed-loop light steering, food-contact feeding, feeding reward, rest reward,
-  memory-biased vision and turning, and reward-strengthened odour → forward
-  weights,
+  memory-biased vision and turning, reward-strengthened odour → forward weights,
+  collision containment, and organism-level food regrowth,
 - spatial memory encoding, saturation, awake decay, sleep preservation,
   lateralised recall, and the no-phantom-memory rule after sleep,
 - group snapshots, connectivity matrix, weight summary, and activity traces,
 - hunger and energy dynamics, rest hysteresis, digestion, gut capacity, feeding,
-  survival modulation ranges, and food-patch validation.
+  and survival modulation ranges,
+- world validation, default determinism, light/odour attenuation, occlusion,
+  odour wall leakage, touch proximity, food depletion/regrowth, feeding limits,
+  collision push-out, snapshot restore, and unit-interval sampling.
 
-**Binary tests (2)** cover the live path renderer: grid shape, start/end
-markers, and optional scene bounds.
+**Binary tests (2)** cover the live world map: grid shape, start/end markers,
+optional world bounds, and the `L`/`F`/`#` entity markers.
 
 **Integration tests (17)** use only the public API and specify behaviour:
 
@@ -404,7 +410,7 @@ they are intentionally behavioural rather than implementation-coupled.
 
 ## 12. Performance decisions
 
-Current decisions (phases 1–5):
+Current decisions (phases 1–6):
 
 - **SoA + packed synapses + CSR.** Cache-friendly, no per-neuron allocation.
 - **Pre-allocated delay ring and spike buffer.** No step-time allocation.
@@ -435,7 +441,7 @@ close to being challenged (~13 MiB at 10k/500k).
 | Full sleep architecture / circadian rhythm | Phase 5 consolidates an existing memory during rest; it is not sleep staging. |
 | Full reinforcement learning / value function | Phase 5 has one reward scalar and reduced three-factor STDP, not an RL agent. |
 | Cognitive map / episode memory | Phase 5 stores one position plus strength; no map or replay. |
-| World, distributed food, obstacles, real light/odour fields | Phase 6; phase 4 has one placeholder food patch and scene. |
+| Real vision / odour diffusion / plume | Phase 6 samples scalar light, odour, and touch fields; there is no image, diffusion, or plume. |
 | Overlay / click-through | Phase 7; Windows-specific code must stay outside the brain. |
 | Saves | Phase 7; versioned format and atomic writes are needed. |
 | Dashboard | Phase 7/8; terminal inspection is enough for now. |
@@ -443,10 +449,10 @@ close to being challenged (~13 MiB at 10k/500k).
 
 ## 14. How later phases connect
 
-- **Sensory encoding (phase 3/6):** phase 3 converts placeholder visual,
-  olfactory, and tactile estimates into receptor-group currents; phase 6 will
-  replace the placeholder scene with a real world. Sensory information must not
-  directly set motor state.
+- **Sensory encoding (phase 3/6, implemented):** phase 6 samples a real world
+  with lights, odour sources, and touch geometry and turns it into a sensor
+  frame; `senses` maps that frame to receptor-group currents. Sensory information
+  must not directly set motor state.
 - **Motor decoding (phase 3):** phase 3 filters spikes from three motor pools
   and maps them to forward speed and turn rate. The mapping is physical, not an
   animation script; later phases can add flight, feeding, and rest pools.
@@ -774,7 +780,8 @@ The phase-3 `SensoryScene` is a placeholder:
 
 `sample_scene` turns body pose into a frame. This is receptor encoding, not
 perception: there is no image, no odour field, no object recognition, and no
-texture. Phase 6 replaces this with a real world.
+texture. Phase 6 replaced this placeholder with a real world; section 22 documents
+the replacement.
 
 ### 19.4 Drive, not behaviour
 
@@ -880,7 +887,8 @@ gain and tonic/ambient drive. It never writes a motor rate, a body velocity, or 
 scripted feeding action.
 
 The fly feeds only by contacting the placeholder food patch. Nothing decides
-"the fly should eat now"; contact plus a bite rate determines ingestion.
+"the fly should eat now"; contact plus a bite rate determines ingestion. Phase 6
+replaces the patch with distributed world sources but keeps the same contact rule.
 
 ### 20.2 State and update
 
@@ -950,8 +958,8 @@ and bite rate. On each step, if the body is inside the radius and food remains,
 the organism offers `min(bite_rate * dt, amount)` to `SurvivalState` and removes
 only what the gut accepts. The patch depletes and does not regrow in phase 4.
 
-This is intentionally smaller than phase 6. It gives feeding a physical trigger
-and makes hunger/energy observable without pretending to be a world model.
+This is intentionally smaller than phase 6. Phase 6 replaced it with distributed,
+depleting, regrowing sources and collision-aware movement.
 
 ### 20.5 Step order
 
@@ -1178,3 +1186,183 @@ and it is one reason the conditioning demo uses a short trace.
 - The timescales and gains are demo tuning choices, not measurements from
   *Drosophila*.
 
+## 22. Phase 6 world
+
+### 22.1 Scope and the honesty rule
+
+Phase 6 replaces the placeholder scene with a world the organism owns. The rule
+is unchanged: **the world supplies receptor input, never a motor command**. Light,
+odour, and touch are sampled at the body pose; the network decides what to spike;
+the body still integrates only decoded motor activity.
+
+The world is a reduced 2D environment, not a physical simulation. It has no
+fluid dynamics, odour plume, texture, image, articulated geometry, or soft-body
+contact. Collision is positional correction with damping. Food is a scalar amount
+per source. These choices keep the environment testable and deterministic.
+
+### 22.2 Geometry and entities
+
+`WorldConfig` is static description stored in `OrganismConfig`; `World` is the
+live state stored in `Organism`. The world owns:
+
+| Entity | Fields | Role |
+| --- | --- | --- |
+| `Bounds` | min/max x and y | rectangular limits and wall touch |
+| `LightSource` | position, intensity | visual stimulus |
+| `FoodSource` | position, amount, capacity, radius, bite rate, regrowth, odour | food and odour |
+| `Obstacle` | `Circle` or `Rect` | solid movement, light, and odour blocker |
+| `Surface` | endpoints, touch range | non-solid tactile segment |
+
+Validation rejects non-finite values, empty bounds, negative sizes, food above
+capacity, a body radius larger than the world, and non-positive attenuation
+scales. `WorldConfig::empty()` builds a huge empty world with no lights, food,
+obstacles, or surfaces; the conditioning demo uses it to isolate injected input.
+
+The default world has bounds `[-600, 600] × [-450, 450]`, body radius 8, two
+lights at `(250, 180)` intensity 1.0 and `(-350, -250)` intensity 0.55, three food
+sources at `(-200, 220)`, `(330, -120)`, and `(-400, -300)` with capacities
+8 / 6 / 6, a rectangular obstacle at `(0, -260)` with half extents `220 × 18`, a
+circular obstacle at `(140, 40)` radius 35, and a vertical surface at
+`x = 450` from `y = -200` to `y = 200` with range 30. `light_scale = 400`,
+`odour_scale = 250`, and `touch_range = 40`.
+
+### 22.3 Sensory sampling
+
+`World::sample(position, heading)` returns a clamped `SensorFrame`. Vision sums
+every light source:
+
+```text
+d          = hypot(light - position)
+relative   = wrap(atan2(dy, dx) - heading)
+attenuation = 1 / (1 + d / light_scale)
+visible    = 1 if the segment is clear, else 0
+I_eye      = sum(intensity * attenuation * visible * eye_response(relative, ±0.45))
+eye_response(angle, offset) = exp(-(wrap(angle - offset))^2 / (2 * 0.55^2))
+```
+
+Left and right eyes use opposite offsets, so a light on one side makes that eye
+brighter. `line_of_sight` tests every obstacle with a circle-to-segment distance
+or a slab test for rectangles. An observer already inside an obstacle ignores
+that obstacle, so an impossible pose cannot black out the world.
+
+Odour sums food sources:
+
+```text
+fraction   = clamp(amount / capacity, 0, 1)
+attenuation = exp(-d / odour_scale)
+visible    = 1 if clear, else 0.10
+odour      = sum(odour_intensity * fraction * attenuation * visible)
+```
+
+A wall therefore reduces odour without making it zero, and an exhausted source
+stops contributing. This is a scalar field approximation, not diffusion.
+
+Touch is the maximum proximity over bounds, obstacles, and surfaces:
+
+```text
+proximity(d, range) = clamp(1 - d / range, 0, 1)   (0 when range <= 0)
+```
+
+`Bounds::distance_to_edge`, `Obstacle::distance_to` (zero inside), and
+`Surface::distance_to` supply the distances. Touch does not carry direction or
+identity.
+
+### 22.4 Collision and body motion
+
+After the body integrates its decoded drive, `World::resolve` corrects the pose:
+
+1. clamp the point inside the bounds with a `body_radius` margin;
+2. push it out of every obstacle by `body_radius`;
+3. clamp to the bounds again.
+
+`resolve` returns `Some(position)` only when the point moved. The organism applies
+the correction and multiplies speed by 0.25 and turn rate by 0.5. It never edits
+heading or writes a motor rate, so the brain must drive the body away from the
+obstacle. A point deep inside a rectangle is pushed out through the nearest face;
+a point exactly at a circle centre is pushed along `+x`.
+
+### 22.5 Food, depletion, and regrowth
+
+`World::feed_at(position, dt, accept)` gives every source within its contact
+radius a chance to feed:
+
+```text
+offered  = min(bite_rate * dt, amount)
+accepted = clamp(accept(offered), 0, offered)
+amount  <- amount - accepted
+```
+
+The closure is `SurvivalState::feed`, so the gut capacity still caps intake across
+sources. Only accepted food leaves the world. The source that supplied the most
+food is reported with its position, and the organism uses it to encode spatial
+memory. `World::step` regrows each source by `regrowth_per_s * dt` toward
+`max_amount` and advances world time. `--no-food` / `--food 0` removes the sources
+entirely, so regrowth cannot reintroduce food.
+
+### 22.6 Ownership and snapshots
+
+`OrganismConfig` contains `WorldConfig`; because food and geometry are `Vec`s, the
+config is `Clone` but no longer `Copy`. `build_organism` clones the config into a
+live `World`. `WorldSnapshot` holds elapsed time and per-source food amounts;
+`restore` validates the source count, time, and every amount against capacity.
+This is in-memory ownership only: writing the snapshot to disk is phase 7.
+
+### 22.7 Organism step order
+
+`Organism::step` now runs:
+
+1. derive survival modulation from the current state,
+2. sample the world at the body pose,
+3. apply survival gain to the sensor frame,
+4. inject receptor currents,
+5. add remembered-food currents to the visual pools,
+6. add gain-scaled tonic and ambient drive,
+7. step the spiking network (reward-trace decay and reward-scaled STDP),
+8. filter motor spikes and decode forward/turn drive,
+9. integrate the body,
+10. resolve collision against bounds and obstacles,
+11. consume food from every source in contact; a meal raises reward and encodes
+    the best source position,
+12. advance food regrowth and world time,
+13. update hunger, energy, gut, and rest,
+14. add the rest reward if resting,
+15. decay or consolidate memory according to the rest state.
+
+Movement still comes only from step 8 → 9. Collision changes position and damps
+velocity after the fact; feeding requires the body to have reached a source under
+network control.
+
+### 22.8 Measured behaviour
+
+Representative 1,000-neuron, seed 42 `fly-organism` runs:
+
+| Run | Result |
+| --- | --- |
+| 20 s, default | no food eaten, 115k–177k steps/s (29–44× real time) |
+| 60 s, default | no food eaten, 14.98 of 20 capacity left after regrowth, 150k–179k steps/s (38–45×) |
+| 60 s, `--food-at-light` | 14.67 units eaten, memory `(246, 173)` strength 1.00, 27.8M rewarded updates, 78k–146k steps/s (20–37×) |
+| 60 s, `--food-at-light --no-reward` | 14.71 units eaten, reward trace 0.000, 0 rewarded updates, memory still forms at strength 1.00, recall L 8.32 / R 0.52 mV |
+| 60 s, `--no-food` | no sources, 0 units eaten, energy 0.34, rest 0 s, 108k–183k steps/s (27–46×) |
+| 180 s, `--no-food` | rest 24.0 s, energy 0.55, no phantom memory, 145k–186k steps/s (36–47×) |
+
+The `--food-at-light` cluster sits in a ring of radius 8 around the first light,
+which is why the remembered position is near but not exactly the light. The
+updated zero-reward report now counts only reward the network actually applied, so
+disabling reward shows `last reward 0.0000` while memory still forms. Throughput
+varies by tens of percent between sessions on the reference machine, so the ranges
+are representative rather than precise.
+
+### 22.9 Phase-6 limitations
+
+- 2D plane only; no flight, altitude, articulated body, or 3D world.
+- Light is a point source with binary occlusion and a simple distance falloff.
+- Odour is a scalar per source with fixed wall leakage; no wind, diffusion, or
+  plume.
+- Touch is a proximity scalar with no direction, texture, or contact force.
+- Collision is positional correction plus speed damping, not impulse physics.
+- Food is one scalar amount, one nutrient, and one bite rate per source.
+- Surfaces can be felt but not landed on, climbed, or gripped.
+- The world is not persisted to disk; the snapshot is in memory only.
+- There is no renderer, camera, sprite, or desktop overlay.
+- Default geometry, gains, and scales are demo tuning choices, not measurements
+  from a real environment.

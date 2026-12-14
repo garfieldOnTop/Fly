@@ -15,8 +15,9 @@
 //!    into left/right visual currents. The network then decides what to do with
 //!    that input; memory never sets a motor rate or a body velocity.
 //!
-//! Phase 6 can replace the single position with a real world map and phase 7
-//! can persist it to disk.
+//! Phase 6 keeps the single remembered position while the organism explores a
+//! real world. A multi-site map is later work; phase 7 can persist the memory to
+//! disk.
 
 use crate::body::wrap_angle;
 

@@ -213,13 +213,77 @@ Known phase-5 limitations:
 - Reward, memory, and their traces are not persisted yet; persistence is
   phase 7.
 
-## Phase 6 — Environment
+## Phase 6 — Environment (complete)
 
-- Navigable 2D world.
-- Food sources and depletion/regrowth.
-- Obstacles, surfaces, light sources, boundaries.
-- Sensory encoders for vision, smell, touch.
-- World state saved with the organism.
+Deliverables:
+
+- [x] Navigable bounded 2D world with rectangular limits and collision margins.
+- [x] Point light sources with distance attenuation and solid-obstacle occlusion.
+- [x] Distributed food sources that deplete on contact and regrow toward capacity.
+- [x] Food also acts as the odour source, with exponential attenuation and partial
+      leakage through walls.
+- [x] Circular and rectangular solid obstacles that block movement, light, and
+      most odour, plus non-solid tactile surface segments.
+- [x] Vision, odour, and touch sampled from the world instead of the phase-3
+      placeholder scene.
+- [x] Collision resolution that pushes the body out of solids, damps speed and
+      turn rate, and never changes heading or writes a motor command.
+- [x] Multi-source feeding through `World::feed_at`, with the gut cap still
+      enforced by `SurvivalState::feed`.
+- [x] World state owned by the organism and carried in a `WorldSnapshot` of time
+      and per-source food amounts.
+- [x] `fly-organism` world setup/reporting, a world-aware ASCII map (`L`, `F`,
+      `#`, `=`), and a collision indicator.
+- [x] Flags: `--food <UNITS>` distributes total initial food by capacity,
+      `--food-at-light` clusters sources around the first light, and `--no-food`
+      removes every source so regrowth cannot reintroduce food.
+- [x] Tests for sampling, attenuation, occlusion, odour leakage, touch,
+      collision, feeding, regrowth, snapshots, invalid configuration, and
+      organism-level world use.
+- [x] Documentation of equations, defaults, flags, measured runs, and limits.
+
+Acceptance evidence:
+
+- `cargo test` passes (108 tests: 89 unit + 2 binary + 17 integration).
+- `cargo clippy --all-targets -- -D warnings` is clean.
+- A left/right light still produces the corresponding eye bias; a solid obstacle
+  between the fly and a light drives both visual channels to zero.
+- Odour tracks remaining food, sums multiple sources, and falls when a wall
+  blocks the straight path.
+- Touch rises near boundaries, obstacles, and surfaces and is zero away from
+  them.
+- Food is consumed only inside a source radius, respects the gut cap, depletes,
+  and regrows toward capacity.
+- Collision keeps the body inside bounds and out of obstacles without changing
+  heading or motor rates; the test pins the position correction.
+- 60 s `--food-at-light` eats 14.67 units, ends with memory `(246, 173)` at
+  strength 1.00, and runs at roughly 78k–146k steps/s (20–37× real time).
+- 60 s `--food-at-light --no-reward` eats 14.71 units with a zero reward trace and
+  0 rewarded updates, so world feeding is isolated from reward.
+- 60 s default eats nothing and leaves 14.98 of 20 capacity after regrowth.
+- 180 s `--no-food` enters rest for 24.0 s, ends at energy 0.55, forms no phantom
+  memory, and runs at roughly 145k–186k steps/s (36–47× real time).
+- `fly-conditioning` is unchanged by the world refactor: final odour response
+  103.981 vs 100.182 Hz and odour → forward weight 13.159 vs 11.768 mV.
+
+Known phase-6 limitations:
+
+- The world is a 2D plane with simple geometry: no fluid dynamics, odour plume,
+  texture, image, or articulated collision.
+- Light attenuation is `1 / (1 + d / light_scale)` with binary occlusion, not
+  radiance transport or shadows with soft edges.
+- Odour leaks through every solid at a fixed 10%; there is no wind, diffusion, or
+  source-specific chemistry.
+- Surfaces are tactile segments; they do not support landing, climbing, or
+  friction.
+- Collision is positional correction plus speed damping, not impulse-based
+  physics.
+- Food is a scalar amount per source with one nutrient and one bite rate; there is
+  no food identity, handling time, or competitor.
+- The world is owned in memory but not written to disk; persistence is phase 7.
+- The desktop overlay, sprite, and camera are phase 7.
+- Tuning values are chosen for a watchable demo, not measured from a real fly or
+  environment.
 
 ## Phase 7 — Windows desktop integration
 

@@ -1,11 +1,12 @@
-//! Closed sensorimotor demo with survival, reward learning, and memory.
+//! Closed sensorimotor demo with a world, survival, reward learning, and memory.
 //!
-//! The fly samples a small sensory scene, injects receptor currents into its
-//! spiking network, filters motor spikes into rates, and moves a 2D body. Hunger,
-//! energy, feeding, and rest modulate receptor gain and background drive; food
-//! and rest raise a reward trace that scales excitatory STDP; feeding encodes the
-//! food location into a spatial memory that biases visual input. No movement is
-//! scripted. This binary is headless; the desktop overlay is a later phase.
+//! The fly samples a bounded 2D world with lights, distributed food, obstacles,
+//! and surfaces. It injects receptor currents into its spiking network, filters
+//! motor spikes into rates, and moves a 2D body. Hunger, energy, feeding, and
+//! rest modulate receptor gain and background drive; food and rest raise a
+//! reward trace that scales excitatory STDP; feeding encodes the food location
+//! into a spatial memory that biases visual input. No movement is scripted. This
+//! binary is headless; the desktop overlay is a later phase.
 
 use std::error::Error;
 use std::io::{IsTerminal, Write};
@@ -14,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use desktop_fly::monitoring::{connectivity_summary, group_snapshots, weight_summary};
-use desktop_fly::senses::SensoryScene;
-use desktop_fly::{build_organism, Organism, OrganismConfig, Rng};
+use desktop_fly::world::World;
+use desktop_fly::{build_organism, Organism, OrganismConfig, Rng, WorldConfig};
 
 #[derive(Clone, Debug)]
 struct DemoConfig {
@@ -72,14 +73,19 @@ fn run() -> Result<(), Box<dyn Error>> {
     organism_config.dt_ms = config.dt_ms;
     organism_config.seed = config.seed;
     organism_config.plasticity = config.plasticity;
-    organism_config.food.amount = config.food_amount;
+    if config.food_amount > 0.0 {
+        set_food_total(&mut organism_config.world, config.food_amount);
+    } else {
+        // `--no-food` / `--food 0` removes the sources entirely, so regrowth
+        // cannot reintroduce food later.
+        organism_config.world.food.clear();
+    }
     organism_config.reward.enabled = config.reward;
     organism_config.memory.enabled = config.memory;
     if config.food_at_light {
-        organism_config.food.position = organism_config.scene.light;
+        place_food_at_light(&mut organism_config.world);
     }
     let mut organism = build_organism(&organism_config)?;
-    let scene = organism.scene;
     let initial_weights = weight_summary(&organism.network);
 
     let live = config.live.unwrap_or_else(auto_live);
@@ -92,7 +98,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut live_view = LiveView::new(live, config.refresh_ms);
 
     if !live {
-        print_intro(&organism, &config, &scene, &initial_weights);
+        print_intro(&organism, &config, &initial_weights);
     }
 
     let steps = ((config.duration_s * 1000.0) / f64::from(organism.network.dt_ms())).round() as u64;
@@ -111,7 +117,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut total_spikes = 0u64;
 
     if live {
-        live_view.draw(&organism, 0, steps, &path, &scene);
+        live_view.draw(&organism, 0, steps, &path);
     } else {
         println!("simulation");
         println!("----------");
@@ -166,7 +172,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
         if live {
             if live_view.due() {
-                live_view.draw(&organism, step + 1, steps, &path, &scene);
+                live_view.draw(&organism, step + 1, steps, &path);
             }
             if speed > 0.0 && step % throttle_every == 0 {
                 let target = (step as f64 + 1.0) * dt_s / speed;
@@ -182,10 +188,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     let final_weights = weight_summary(&organism.network);
 
     if live {
-        live_view.draw(&organism, steps, steps, &path, &scene);
+        live_view.draw(&organism, steps, steps, &path);
         live_view.finish();
         clear_screen();
-        print_intro(&organism, &config, &scene, &initial_weights);
+        print_intro(&organism, &config, &initial_weights);
     } else {
         println!();
     }
@@ -211,18 +217,49 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!();
     print_note(&initial_weights, &final_weights);
     println!();
-    print_path(&path, &scene);
+    print_path(&path, &organism.world);
 
     Ok(())
+}
+
+/// Distribute a total initial food amount across the configured sources in
+/// proportion to their capacity.
+fn set_food_total(world: &mut WorldConfig, total: f32) {
+    let capacity = world.food_capacity();
+    if capacity <= 0.0 {
+        return;
+    }
+    for source in &mut world.food {
+        let share = total.max(0.0) * source.max_amount / capacity;
+        source.amount = share.clamp(0.0, source.max_amount);
+    }
+}
+
+/// Move every food source into a small ring around the first light. This keeps
+/// the old `--food-at-light` demonstration while using the phase-6 world.
+fn place_food_at_light(world: &mut WorldConfig) {
+    let Some(light) = world.lights.first().copied() else {
+        return;
+    };
+    let count = world.food.len();
+    if count == 0 {
+        return;
+    }
+    for (index, source) in world.food.iter_mut().enumerate() {
+        let angle = index as f64 * std::f64::consts::TAU / count as f64;
+        source.position = [
+            light.position[0] + 8.0 * angle.cos(),
+            light.position[1] + 8.0 * angle.sin(),
+        ];
+    }
 }
 
 fn print_intro(
     organism: &Organism,
     config: &DemoConfig,
-    scene: &SensoryScene,
     initial_weights: &desktop_fly::monitoring::WeightSummary,
 ) {
-    println!("Desktop Fly — phase 5 organism");
+    println!("Desktop Fly — phase 6 organism");
     println!("=============================");
     println!(
         "{} neurons | {:.2} s | dt {:.3} ms | seed {} | plasticity {}\n",
@@ -239,7 +276,7 @@ fn print_intro(
     println!();
     print_weights(initial_weights);
     println!();
-    print_scene(scene);
+    print_world(&organism.world);
     println!();
     print_survival_setup(organism);
     println!();
@@ -251,21 +288,22 @@ fn print_survival_setup(organism: &Organism) {
     let config = &organism.config.survival;
     let initial = desktop_fly::SurvivalState::new(*config);
     let modulation = initial.modulation();
-    let food = organism.config.food;
+    let world = &organism.world;
     println!("survival");
     println!(
         "  hunger {:.2} | energy {:.2} | gut 0.00 | awake",
         initial.hunger, initial.energy
     );
-    println!(
-        "  food {:.1} units at ({:.0},{:.0}) | radius {:.0} | bite {:.1}/s{}",
-        food.amount,
-        food.position[0],
-        food.position[1],
-        food.radius,
-        food.bite_rate,
-        if food.is_available() { "" } else { " (none)" }
-    );
+    if world.food().is_empty() {
+        println!("  no food sources");
+    } else {
+        println!(
+            "  food {:.1} / {:.1} units across {} sources | regrowth on contact lasts",
+            world.total_food(),
+            world.config().food_capacity(),
+            world.food().len()
+        );
+    }
     println!(
         "  modulation vision x{:.2} | odour x{:.2} | background x{:.2}",
         modulation.vision_gain, modulation.odour_gain, modulation.background_gain
@@ -295,10 +333,20 @@ fn print_survival(organism: &Organism) {
         survival.gut,
         if survival.resting { "resting" } else { "awake" }
     );
-    println!(
-        "food eaten {:.2} units | food left {:.2} | rest {:.1} s",
-        survival.food_eaten, organism.food.amount, survival.rest_time_s
-    );
+    if organism.world.food().is_empty() {
+        println!(
+            "food eaten {:.2} units | no food sources | rest {:.1} s",
+            survival.food_eaten, survival.rest_time_s
+        );
+    } else {
+        println!(
+            "food eaten {:.2} units | food left {:.2} of {:.2} capacity | rest {:.1} s",
+            survival.food_eaten,
+            organism.world.total_food(),
+            organism.world.config().food_capacity(),
+            survival.rest_time_s
+        );
+    }
     println!(
         "modulation vision x{:.2} | odour x{:.2} | background x{:.2}",
         modulation.vision_gain, modulation.odour_gain, modulation.background_gain
@@ -418,7 +466,7 @@ fn parse_args() -> Result<Option<DemoConfig>, Box<dyn Error>> {
 
 fn print_help() {
     println!(concat!(
-        "Desktop Fly — phase 5 organism demo\n",
+        "Desktop Fly — phase 6 organism demo\n",
         "\n",
         "Usage: fly-organism [OPTIONS]\n",
         "\n",
@@ -435,20 +483,21 @@ fn print_help() {
         "  --speed <X>          live speed in simulated seconds per wall second;\n",
         "                       0 = as fast as possible (default: 1.0 with live)\n",
         "  --refresh-ms <MS>    live refresh period in wall milliseconds (default 50)\n",
-        "  --food <UNITS>       food in the patch (default 12.0; 0 = none)\n",
-        "  --no-food            remove the food patch\n",
-        "  --food-at-light      put the food patch at the light source\n",
+        "  --food <UNITS>       total initial food across sources (default 12.0)\n",
+        "  --no-food            remove all food\n",
+        "  --food-at-light      cluster the food sources around the first light\n",
         "  -h, --help           show this help\n",
         "\n",
         "The live dashboard needs ANSI cursor control (Windows Terminal, VS Code,\n",
         "Git Bash). It is enabled automatically only when stdout is a terminal and\n",
         "the terminal looks ANSI-capable. Use --no-live in a plain console.\n",
         "\n",
-        "Sensors are synthetic receptor currents. Movement comes only from\n",
-        "filtered motor-neuron activity; no path is scripted. Hunger and energy\n",
-        "change receptor gain and background drive; food and rest raise a reward\n",
-        "trace that scales excitatory STDP; food location is stored in a memory\n",
-        "that biases visual input. None of these set motor rates directly."
+        "Sensors are receptor currents derived from the 2D world. Movement comes\n",
+        "only from filtered motor-neuron activity; no path is scripted. Hunger\n",
+        "and energy change receptor gain and background drive; food and rest raise\n",
+        "a reward trace that scales excitatory STDP; food location is stored in a\n",
+        "memory that biases visual input. Obstacles block movement, light, and most\n",
+        "odour. None of these set motor rates directly."
     ));
 }
 
@@ -505,14 +554,7 @@ impl LiveView {
         self.enabled && self.last_draw.elapsed() >= self.refresh
     }
 
-    fn draw(
-        &mut self,
-        organism: &Organism,
-        step: u64,
-        total: u64,
-        path: &[[f64; 2]],
-        scene: &SensoryScene,
-    ) {
+    fn draw(&mut self, organism: &Organism, step: u64, total: u64, path: &[[f64; 2]]) {
         if !self.enabled {
             return;
         }
@@ -547,8 +589,18 @@ impl LiveView {
         push_live_line(
             &mut out,
             &format!(
-                "t {:>6.2} / {:<6.2} s | pos ({:>8.1},{:>8.1}) | hd {:>+6.2} | speed {:>5.1}",
-                time_s, total_s, body.x, body.y, body.heading, body.speed
+                "t {:>6.2} / {:<6.2} s | pos ({:>8.1},{:>8.1}) | hd {:>+6.2} | speed {:>5.1}{}",
+                time_s,
+                total_s,
+                body.x,
+                body.y,
+                body.heading,
+                body.speed,
+                if organism.last_collision {
+                    " | collision"
+                } else {
+                    ""
+                }
             ),
         );
         push_live_line(
@@ -568,7 +620,7 @@ impl LiveView {
         push_live_line(
             &mut out,
             &format!(
-                "hunger {:.2} | energy {:.2} | gut {:.2} | {} | food {:.1}",
+                "hunger {:.2} | energy {:.2} | gut {:.2} | {} | food {:.1}/{:.1}",
                 organism.survival.hunger,
                 organism.survival.energy,
                 organism.survival.gut,
@@ -577,7 +629,21 @@ impl LiveView {
                 } else {
                     "awake"
                 },
-                organism.food.amount
+                organism.world.total_food(),
+                organism.world.config().food_capacity()
+            ),
+        );
+        push_live_line(
+            &mut out,
+            &format!(
+                "world x {:.0}..{:.0} y {:.0}..{:.0} | lights {} | obstacles {} | surfaces {}",
+                organism.world.config().bounds.min_x,
+                organism.world.config().bounds.max_x,
+                organism.world.config().bounds.min_y,
+                organism.world.config().bounds.max_y,
+                organism.world.config().lights.len(),
+                organism.world.config().obstacles.len(),
+                organism.world.config().surfaces.len()
             ),
         );
         push_live_line(
@@ -608,11 +674,11 @@ impl LiveView {
             ),
         );
 
-        if let Some(view) = render_path(path, scene, 58, 9, false) {
+        if let Some(view) = render_path(path, &organism.world, 58, 9, false) {
             push_live_line(
                 &mut out,
                 &format!(
-                    "path x {:.0}..{:.0}  (S start, E now; L/O when in view)",
+                    "path x {:.0}..{:.0}  (S start, E now; L light, F food, # solid, = surface)",
                     view.min_x, view.max_x
                 ),
             );
@@ -692,20 +758,81 @@ fn print_weights(summary: &desktop_fly::monitoring::WeightSummary) {
     );
 }
 
-fn print_scene(scene: &SensoryScene) {
-    println!("sensory scene");
+fn print_world(world: &World) {
+    let config = world.config();
+    println!("world");
     println!(
-        "  light ({:.0},{:.0}) intensity {:.2} | odour ({:.0},{:.0}) intensity {:.2} | touch surface x={:.0} range {:.0}",
-        scene.light[0],
-        scene.light[1],
-        scene.light_intensity,
-        scene.odour[0],
-        scene.odour[1],
-        scene.odour_intensity,
-        scene.touch_x,
-        scene.touch_range
+        "  bounds x {:.0}..{:.0} | y {:.0}..{:.0} | body radius {:.0} | light scale {:.0} | odour scale {:.0}",
+        config.bounds.min_x,
+        config.bounds.max_x,
+        config.bounds.min_y,
+        config.bounds.max_y,
+        config.body_radius,
+        config.light_scale,
+        config.odour_scale
     );
-    println!("  (placeholder scene for receptor encoding; not the phase-6 world)");
+    for (index, light) in config.lights.iter().enumerate() {
+        println!(
+            "  light {} ({:.0},{:.0}) intensity {:.2}",
+            index + 1,
+            light.position[0],
+            light.position[1],
+            light.intensity
+        );
+    }
+    for (index, source) in world.food().iter().enumerate() {
+        println!(
+            "  food {} ({:.0},{:.0}) {:.1}/{:.1} | radius {:.0} | bite {:.2}/s | regrow {:.3}/s | odour {:.2}",
+            index + 1,
+            source.position[0],
+            source.position[1],
+            source.amount,
+            source.max_amount,
+            source.radius,
+            source.bite_rate,
+            source.regrowth_per_s,
+            source.odour_intensity
+        );
+    }
+    for (index, obstacle) in config.obstacles.iter().enumerate() {
+        match obstacle {
+            desktop_fly::Obstacle::Circle { centre, radius } => println!(
+                "  obstacle {} circle ({:.0},{:.0}) radius {:.0}",
+                index + 1,
+                centre[0],
+                centre[1],
+                radius
+            ),
+            desktop_fly::Obstacle::Rect {
+                centre,
+                half_extents,
+            } => println!(
+                "  obstacle {} rect ({:.0},{:.0}) half {:.0}x{:.0}",
+                index + 1,
+                centre[0],
+                centre[1],
+                half_extents[0],
+                half_extents[1]
+            ),
+        }
+    }
+    for (index, surface) in config.surfaces.iter().enumerate() {
+        println!(
+            "  surface {} ({:.0},{:.0})..({:.0},{:.0}) range {:.0}",
+            index + 1,
+            surface.a[0],
+            surface.a[1],
+            surface.b[0],
+            surface.b[1],
+            surface.touch_range
+        );
+    }
+    println!(
+        "  touch range {:.0} | {} food sources | {:.1} units remaining",
+        config.touch_range,
+        world.food().len(),
+        world.total_food()
+    );
 }
 
 fn print_body(
@@ -821,14 +948,14 @@ fn print_note(
     println!("Notes");
     println!("-----");
     println!("• Movement is integrated from filtered motor-neuron spikes only.");
-    println!("• Sensors are synthetic receptor currents, not real vision or olfaction.");
+    println!("• Sensors are receptor currents from the world, not real vision or olfaction.");
     println!(
-        "• The scene is a placeholder; the full world, obstacles, and desktop shell are later phases."
+        "• The world has bounds, lights, distributed regrowing food, obstacles, and surfaces; persistence and the desktop shell are later phases."
     );
     println!(
         "• Reward scales excitatory STDP; memory biases visual input. Neither writes a motor command."
     );
-    println!("• Flying, articulated biomechanics, and sleep staging are TODO.");
+    println!("• Flying, articulated biomechanics, sleep staging, and multi-site memory are TODO.");
 }
 
 struct PathView {
@@ -841,10 +968,10 @@ struct PathView {
 
 fn render_path(
     points: &[[f64; 2]],
-    scene: &SensoryScene,
+    world: &World,
     width: usize,
     height: usize,
-    include_scene_in_bounds: bool,
+    include_world_in_bounds: bool,
 ) -> Option<PathView> {
     if points.is_empty() {
         return None;
@@ -862,21 +989,43 @@ fn render_path(
         .map(|p| p[1])
         .fold(f64::NEG_INFINITY, f64::max);
 
-    if include_scene_in_bounds {
-        for point in [scene.light, scene.odour] {
-            min_x = min_x.min(point[0]);
-            max_x = max_x.max(point[0]);
-            min_y = min_y.min(point[1]);
-            max_y = max_y.max(point[1]);
+    let config = world.config();
+    if include_world_in_bounds {
+        min_x = min_x.min(config.bounds.min_x);
+        max_x = max_x.max(config.bounds.max_x);
+        min_y = min_y.min(config.bounds.min_y);
+        max_y = max_y.max(config.bounds.max_y);
+        for light in &config.lights {
+            min_x = min_x.min(light.position[0]);
+            max_x = max_x.max(light.position[0]);
+            min_y = min_y.min(light.position[1]);
+            max_y = max_y.max(light.position[1]);
         }
-        min_x = min_x.min(scene.touch_x);
-        max_x = max_x.max(scene.touch_x);
+        for source in world.food() {
+            min_x = min_x.min(source.position[0]);
+            max_x = max_x.max(source.position[0]);
+            min_y = min_y.min(source.position[1]);
+            max_y = max_y.max(source.position[1]);
+        }
+        for obstacle in &config.obstacles {
+            let (centre, half) = match obstacle {
+                desktop_fly::Obstacle::Circle { centre, radius } => (*centre, [*radius, *radius]),
+                desktop_fly::Obstacle::Rect {
+                    centre,
+                    half_extents,
+                } => (*centre, *half_extents),
+            };
+            min_x = min_x.min(centre[0] - half[0]);
+            max_x = max_x.max(centre[0] + half[0]);
+            min_y = min_y.min(centre[1] - half[1]);
+            max_y = max_y.max(centre[1] + half[1]);
+        }
     }
 
     let span_x = (max_x - min_x).max(1.0);
     let span_y = (max_y - min_y).max(1.0);
-    let pad_x = span_x * 0.08;
-    let pad_y = span_y * 0.08;
+    let pad_x = span_x * 0.04;
+    let pad_y = span_y * 0.04;
     min_x -= pad_x;
     max_x += pad_x;
     min_y -= pad_y;
@@ -892,6 +1041,48 @@ fn render_path(
             .clamp(0.0, (height - 1) as f64) as usize;
         (x, y)
     };
+    let cell_world = |x: usize, y: usize| -> [f64; 2] {
+        [
+            min_x + (x as f64 / (width - 1) as f64) * (max_x - min_x),
+            max_y - (y as f64 / (height - 1) as f64) * (max_y - min_y),
+        ]
+    };
+
+    // Boundaries and solid obstacles.
+    for x in 0..width {
+        grid[0][x] = '#';
+        grid[height - 1][x] = '#';
+    }
+    for row in grid.iter_mut().take(height - 1).skip(1) {
+        row[0] = '#';
+        row[width - 1] = '#';
+    }
+    for (y, row) in grid.iter_mut().enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
+            let point = cell_world(x, y);
+            if config
+                .obstacles
+                .iter()
+                .any(|obstacle| obstacle.contains(point))
+            {
+                *cell = '#';
+            }
+        }
+    }
+
+    // Non-solid surfaces.
+    for surface in &config.surfaces {
+        let samples = 96;
+        for step in 0..=samples {
+            let t = step as f64 / samples as f64;
+            let point = [
+                surface.a[0] + t * (surface.b[0] - surface.a[0]),
+                surface.a[1] + t * (surface.b[1] - surface.a[1]),
+            ];
+            let (x, y) = to_cell(point);
+            grid[y][x] = '=';
+        }
+    }
 
     for point in points {
         let (x, y) = to_cell(*point);
@@ -901,11 +1092,14 @@ fn render_path(
     grid[start_y][start_x] = 'S';
     let (end_x, end_y) = to_cell(*points.last().expect("checked non-empty"));
     grid[end_y][end_x] = 'E';
-    for (point, symbol) in [(scene.light, 'L'), (scene.odour, 'O')] {
-        if point[0] >= min_x && point[0] <= max_x && point[1] >= min_y && point[1] <= max_y {
-            let (x, y) = to_cell(point);
-            grid[y][x] = symbol;
-        }
+
+    for light in &config.lights {
+        let (x, y) = to_cell(light.position);
+        grid[y][x] = 'L';
+    }
+    for source in world.food() {
+        let (x, y) = to_cell(source.position);
+        grid[y][x] = 'F';
     }
 
     let rows = grid
@@ -921,8 +1115,8 @@ fn render_path(
     })
 }
 
-fn print_path(points: &[[f64; 2]], scene: &SensoryScene) {
-    let Some(view) = render_path(points, scene, 72, 22, true) else {
+fn print_path(points: &[[f64; 2]], world: &World) {
+    let Some(view) = render_path(points, world, 72, 22, true) else {
         return;
     };
     let height = view.rows.len();
@@ -933,7 +1127,7 @@ fn print_path(points: &[[f64; 2]], scene: &SensoryScene) {
     }
     println!("         +{}+", "-".repeat(width));
     println!(
-        "          x {:.0}..{:.0} | S start, E end, L light, O odour, * path",
+        "          x {:.0}..{:.0} | S start, E end, * path, L light, F food, # solid, = surface",
         view.min_x, view.max_x
     );
 }
@@ -944,14 +1138,9 @@ mod tests {
 
     #[test]
     fn path_view_has_the_requested_shape_and_marks_endpoints() {
-        let scene = SensoryScene {
-            light: [-1_000.0, -1_000.0],
-            odour: [-900.0, -800.0],
-            touch_x: -500.0,
-            ..SensoryScene::default()
-        };
+        let world = World::new(WorldConfig::default()).unwrap();
         let points = [[0.0, 0.0], [250.0, 250.0], [500.0, 500.0]];
-        let view = render_path(&points, &scene, 40, 12, false).unwrap();
+        let view = render_path(&points, &world, 40, 12, false).unwrap();
         assert_eq!(view.rows.len(), 12);
         assert!(view.rows.iter().all(|row| row.chars().count() == 40));
         let text = view.rows.join("\n");
@@ -961,13 +1150,20 @@ mod tests {
     }
 
     #[test]
-    fn scene_bounds_can_be_included_or_ignored() {
-        let scene = SensoryScene::default();
+    fn world_bounds_and_entities_can_be_included_or_ignored() {
+        let world = World::new(WorldConfig::default()).unwrap();
+        let bounds = world.config().bounds;
         let points = [[0.0, 0.0], [10.0, 10.0]];
-        let focused = render_path(&points, &scene, 30, 10, false).unwrap();
-        let full = render_path(&points, &scene, 30, 10, true).unwrap();
-        assert!(full.min_x <= scene.odour[0]);
-        assert!(full.max_x >= scene.touch_x);
+        let focused = render_path(&points, &world, 30, 10, false).unwrap();
+        let full = render_path(&points, &world, 30, 10, true).unwrap();
+        assert!(full.min_x <= bounds.min_x);
+        assert!(full.max_x >= bounds.max_x);
+        assert!(full.min_y <= bounds.min_y);
+        assert!(full.max_y >= bounds.max_y);
         assert!(focused.max_x < full.max_x);
+        let text = full.rows.join("\n");
+        assert!(text.contains('L'));
+        assert!(text.contains('F'));
+        assert!(text.contains('#'));
     }
 }

@@ -3,7 +3,8 @@
 //! A biologically inspired digital organism. This crate is being built in
 //! phases. Phases 1–2 provide the neural substrate; phase 3 adds the body,
 //! receptors, and closed sensorimotor loop; phase 4 adds slow survival
-//! physiology; **phase 5 adds reward-modulated plasticity and food memory**:
+//! physiology; phase 5 adds reward-modulated plasticity and food memory;
+//! **phase 6 adds a navigable 2D world**:
 //!
 //! * leaky integrate-and-fire (LIF) neurons,
 //! * sparse, delay-aware synapses,
@@ -14,11 +15,13 @@
 //! * vision, odour, and touch receptor encoders,
 //! * filtered motor readout and 2D body physics,
 //! * hunger, energy, feeding, rest, and metabolism as input-side modulation,
-//! * a remembered food location that biases visual receptor input.
+//! * a remembered food location that biases visual receptor input,
+//! * a bounded world with distributed food, regrowth, obstacles, surfaces,
+//!   lights, occlusion, touch, and collision.
 //!
-//! The neural engine, body, survival layer, and memory have no dependency on
-//! rendering, Windows, or any other platform code. The desktop shell and full
-//! world are added in later phases and are intentionally absent here.
+//! The neural engine, body, survival layer, memory, and world have no dependency
+//! on rendering, Windows, or any other platform code. The desktop shell and
+//! persistence are added in later phases and are intentionally absent here.
 //!
 //! ## Scientific honesty
 //!
@@ -49,6 +52,7 @@ pub mod organism;
 pub mod rng;
 pub mod senses;
 pub mod survival;
+pub mod world;
 
 pub use body::{wrap_angle, Body, BodyConfig, MotorDrive, MotorRates};
 pub use brain::learning::{LearningConfig, LearningStats, RewardConfig};
@@ -69,7 +73,8 @@ pub use organism::{
     OrganismDriveConfig, ReceptorGroups,
 };
 pub use rng::Rng;
-pub use senses::{
-    receptor_currents, sample_scene, ReceptorCurrents, SenseConfig, SensorFrame, SensoryScene,
+pub use senses::{receptor_currents, ReceptorCurrents, SenseConfig, SensorFrame};
+pub use survival::{SurvivalConfig, SurvivalModulation, SurvivalState};
+pub use world::{
+    Bounds, FoodSource, LightSource, Meal, Obstacle, Surface, World, WorldConfig, WorldSnapshot,
 };
-pub use survival::{FoodPatch, SurvivalConfig, SurvivalModulation, SurvivalState};

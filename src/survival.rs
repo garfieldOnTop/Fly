@@ -5,9 +5,9 @@
 //! tonic/ambient drive that the network receives, so hunger and fatigue change
 //! what the brain works with while movement stays spike-driven.
 //!
-//! The phase-4 food patch is a single placeholder source at a fixed position.
-//! Phase 6 replaces it with a real world with food distribution, depletion, and
-//! regrowth.
+//! Food itself belongs to the phase-6 [`crate::world::World`]: distributed
+//! sources deplete, regrow, and are consumed through contact. This module only
+//! models what the body does with the food once it is in the gut.
 
 use crate::senses::SensorFrame;
 
@@ -338,60 +338,6 @@ impl SurvivalState {
     }
 }
 
-/// A single placeholder food source.
-///
-/// Phase 6 replaces this with distributed, regrowing food. For phase 4 it is a
-/// small patch that the fly can contact and eat from.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FoodPatch {
-    /// World position `[x, y]`.
-    pub position: [f64; 2],
-    /// Food remaining, in food units.
-    pub amount: f32,
-    /// Contact radius, in world units.
-    pub radius: f64,
-    /// Maximum ingestion rate, in food units per second.
-    pub bite_rate: f32,
-}
-
-impl FoodPatch {
-    /// Create a food patch.
-    pub fn new(position: [f64; 2], amount: f32, radius: f64, bite_rate: f32) -> Self {
-        Self {
-            position,
-            amount,
-            radius,
-            bite_rate,
-        }
-    }
-
-    /// Check that the patch is usable.
-    pub fn validate(&self) -> Result<(), &'static str> {
-        if !self.position[0].is_finite() || !self.position[1].is_finite() {
-            return Err("food position must be finite");
-        }
-        for (name, value) in [
-            ("food amount", self.amount),
-            ("food radius", self.radius as f32),
-            ("food bite_rate", self.bite_rate),
-        ] {
-            if !value.is_finite() || value < 0.0 {
-                return Err(match name {
-                    "food amount" => "food amount must be finite and non-negative",
-                    "food radius" => "food radius must be finite and non-negative",
-                    _ => "food bite_rate must be finite and non-negative",
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether the patch still has food and can be eaten from.
-    pub fn is_available(&self) -> bool {
-        self.amount > 0.0 && self.radius > 0.0 && self.bite_rate > 0.0
-    }
-}
-
 fn clamp_unit(value: f32) -> f32 {
     if value.is_finite() {
         value.clamp(0.0, 1.0)
@@ -529,17 +475,5 @@ mod tests {
         config = SurvivalConfig::default();
         config.rest_enter_energy = f32::NAN;
         assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn food_patch_validation_and_availability() {
-        let patch = FoodPatch::new([0.0, 0.0], 1.0, 10.0, 0.5);
-        assert!(patch.validate().is_ok());
-        assert!(patch.is_available());
-        let empty = FoodPatch::new([0.0, 0.0], 0.0, 10.0, 0.5);
-        assert!(!empty.is_available());
-        assert!(FoodPatch::new([f64::NAN, 0.0], 1.0, 1.0, 1.0)
-            .validate()
-            .is_err());
     }
 }

@@ -15,8 +15,7 @@
 use std::error::Error;
 use std::process::ExitCode;
 
-use desktop_fly::senses::SensoryScene;
-use desktop_fly::{build_organism, Organism, OrganismConfig, Rng};
+use desktop_fly::{build_organism, Organism, OrganismConfig, Rng, WorldConfig};
 
 #[derive(Clone, Debug)]
 struct DemoConfig {
@@ -144,23 +143,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn zero_scene() -> SensoryScene {
-    SensoryScene {
-        light: [0.0, 0.0],
-        light_intensity: 0.0,
-        odour: [0.0, 0.0],
-        odour_intensity: 0.0,
-        touch_x: 1.0e9,
-        touch_range: 0.0,
-    }
-}
-
 fn build(config: &DemoConfig, rewarded: bool) -> Result<Organism, Box<dyn Error>> {
     let mut organism_config = OrganismConfig::new(config.neurons);
     organism_config.seed = config.seed;
     organism_config.plasticity = true;
-    organism_config.scene = zero_scene();
-    organism_config.food.amount = 0.0;
+    // No lights, food, obstacles, or touch: only the injected odour and motor
+    // bursts drive the network during conditioning.
+    organism_config.world = WorldConfig::empty();
     organism_config.memory.enabled = false;
     organism_config.reward.enabled = rewarded;
     organism_config.reward.ltp_gain = 8.0;

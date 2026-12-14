@@ -1,20 +1,21 @@
-//! Organism: receptors, spiking brain, motor readout, body, and survival.
+//! Organism: receptors, spiking brain, motor readout, body, survival, and world.
 //!
-//! The organism owns a nine-group spiking network, a small sensor model, a
-//! filtered motor readout, a [`Body`], and slow survival physiology. Each
-//! simulation step is a closed loop:
+//! The organism owns a nine-group spiking network, a filtered motor readout, a
+//! [`Body`], slow survival physiology, and a phase-6 [`World`]. Each simulation
+//! step is a closed loop:
 //!
 //! ```text
 //! survival -> sensory/background gain
-//! scene -> receptor currents -> sensory neurons -> local/inhibitory/motor
+//! world -> receptor currents -> sensory neurons -> local/inhibitory/motor
 //!       -> motor spikes -> filtered rates -> motor drive -> body motion
-//!       -> activity -> hunger/energy/rest update
+//!       -> collision and food contact -> activity -> hunger/energy/rest update
 //! ```
 //!
 //! There is no scripted movement and no direct sensor-to-motor mapping. Sensors
 //! inject current; the network decides what spikes; the body integrates only
 //! the decoded motor rates. Survival state changes receptor gain and background
-//! drive, not motor commands.
+//! drive, not motor commands. The world supplies light, odour, touch, and food,
+//! and it resolves collision against bounds and obstacles.
 
 use std::ops::Range;
 
@@ -25,10 +26,9 @@ use crate::brain::{
 use crate::circuit::ProjectionReport;
 use crate::memory::{MemoryRecall, SpatialMemoryConfig, SpatialMemoryState};
 use crate::rng::Rng;
-use crate::senses::{
-    receptor_currents, sample_scene, ReceptorCurrents, SenseConfig, SensorFrame, SensoryScene,
-};
-use crate::survival::{FoodPatch, SurvivalConfig, SurvivalModulation, SurvivalState};
+use crate::senses::{receptor_currents, ReceptorCurrents, SenseConfig, SensorFrame};
+use crate::survival::{SurvivalConfig, SurvivalModulation, SurvivalState};
+use crate::world::{World, WorldConfig};
 
 /// Parameters for filtering motor spikes and decoding a drive.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,7 +130,7 @@ impl OrganismDriveConfig {
 }
 
 /// Configuration for [`build_organism`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OrganismConfig {
     /// Total neuron count, including receptors, interneurons, and motor cells.
     pub neurons: usize,
@@ -154,16 +154,13 @@ pub struct OrganismConfig {
     pub reward: RewardConfig,
     /// Spatial food memory.
     pub memory: SpatialMemoryConfig,
-    /// Placeholder food source.
-    pub food: FoodPatch,
-    /// Placeholder sensory scene.
-    pub scene: SensoryScene,
+    /// Phase-6 environment: bounds, lights, food, obstacles, and surfaces.
+    pub world: WorldConfig,
 }
 
 impl OrganismConfig {
     /// A standard organism configuration.
     pub fn new(neurons: usize) -> Self {
-        let scene = SensoryScene::default();
         Self {
             neurons,
             dt_ms: 0.25,
@@ -176,8 +173,7 @@ impl OrganismConfig {
             survival: SurvivalConfig::default(),
             reward: RewardConfig::default(),
             memory: SpatialMemoryConfig::default(),
-            food: FoodPatch::new(scene.odour, 12.0, 24.0, 0.5),
-            scene,
+            world: WorldConfig::default(),
         }
     }
 
@@ -209,7 +205,7 @@ impl OrganismConfig {
         self.memory
             .validate()
             .map_err(NetworkError::InvalidProjection)?;
-        self.food
+        self.world
             .validate()
             .map_err(NetworkError::InvalidProjection)?;
         Ok(())
@@ -349,8 +345,8 @@ pub struct Organism {
     pub motors: MotorGroups,
     /// Body state.
     pub body: Body,
-    /// Sensory scene sampled by the receptors.
-    pub scene: SensoryScene,
+    /// Live environment owned by this organism.
+    pub world: World,
     /// Motor spike filter and readout.
     pub readout: MotorReadout,
     /// Wiring report.
@@ -369,8 +365,8 @@ pub struct Organism {
     pub survival: SurvivalState,
     /// Remembered food location.
     pub memory: SpatialMemoryState,
-    /// Placeholder food source.
-    pub food: FoodPatch,
+    /// Whether collision corrected the body during the most recent step.
+    pub last_collision: bool,
     /// Input-side modulation derived from survival state for this step.
     pub last_modulation: SurvivalModulation,
     /// Memory recall currents added during the most recent step.
@@ -443,19 +439,20 @@ impl Organism {
 
     /// Advance the closed loop by one simulation step.
     ///
-    /// Survival state sets input-side gains, the scene is sampled from the
+    /// Survival state sets input-side gains, the world is sampled from the
     /// current body pose, memory recall biases the visual pools, and the network
     /// steps. Motor spikes from this step are filtered, decoded, and integrated
-    /// into the body. Feeding happens on contact with the placeholder food
-    /// patch and raises the reward trace; resting also raises it. Hunger, energy,
-    /// and rest then update from this step's activity, and memory decays or
-    /// consolidates depending on whether the fly is resting.
+    /// into the body. Collision then resolves the new position against bounds and
+    /// obstacles. Feeding happens on contact with any food source and raises the
+    /// reward trace; resting also raises it. Hunger, energy, and rest update from
+    /// this step's activity, food regrows, and memory decays or consolidates
+    /// depending on whether the fly is resting.
     pub fn step(&mut self, rng: &mut Rng) -> Result<(), NetworkError> {
         let modulation = self.survival.modulation();
         self.last_modulation = modulation;
         self.last_reward = 0.0;
 
-        let frame = sample_scene(&self.scene, self.body.position(), self.body.heading);
+        let frame = self.world.sample(self.body.position(), self.body.heading);
         self.last_frame = frame;
         self.apply_senses(&modulation.apply(frame))?;
         self.apply_memory_recall()?;
@@ -470,48 +467,65 @@ impl Organism {
         self.last_drive = decode_motor(self.last_rates, &self.config.motor);
         self.body.step(self.last_drive, dt_ms / 1000.0);
 
+        self.last_collision = false;
+        if let Some(position) = self.world.resolve(self.body.position()) {
+            self.body.x = position[0];
+            self.body.y = position[1];
+            // Collision removes kinetic energy but never changes heading or
+            // writes a motor command. The brain must drive the body away.
+            self.body.speed *= 0.25;
+            self.body.turn_rate *= 0.5;
+            self.last_collision = true;
+        }
+
         let dt_s = dt_ms / 1000.0;
         self.try_feed(dt_s);
+        self.world.step(dt_s);
         self.survival.update(dt_s, body_activity(&self.body));
 
         if self.survival.resting {
             let reward = self.config.reward.rest_reward_per_s * dt_s;
-            if reward > 0.0 {
-                self.network.apply_reward(reward);
-                self.last_reward += reward;
-            }
+            self.raise_reward(reward);
         }
         self.memory.update(dt_s, self.survival.resting);
         Ok(())
     }
 
-    /// Eat from the placeholder food patch if the body is inside its radius.
+    /// Eat from every food source in contact.
     ///
-    /// Feeding also raises the reward trace and encodes the food position into
+    /// The world caps each offer by its bite rate and remaining amount, and
+    /// [`SurvivalState::feed`] caps the total by gut capacity. Feeding also
+    /// raises the reward trace and encodes the best source's position into
     /// spatial memory. Returns the amount ingested this call, in food units.
     pub fn try_feed(&mut self, dt_s: f32) -> f32 {
         self.last_food_consumed = 0.0;
-        if !self.food.is_available() || !dt_s.is_finite() || dt_s <= 0.0 {
-            return 0.0;
-        }
-        let dx = self.body.x - self.food.position[0];
-        let dy = self.body.y - self.food.position[1];
-        if dx.hypot(dy) > self.food.radius {
-            return 0.0;
-        }
-        let offered = (self.food.bite_rate * dt_s).min(self.food.amount).max(0.0);
-        let accepted = self.survival.feed(offered);
-        self.food.amount -= accepted;
-        self.last_food_consumed = accepted;
-        if accepted > 0.0 {
-            let reward = self.config.reward.food_reward_per_unit * accepted;
-            if reward > 0.0 {
-                self.network.apply_reward(reward);
-                self.last_reward += reward;
+        let position = self.body.position();
+        let (world, survival) = (&mut self.world, &mut self.survival);
+        let meal = world.feed_at(position, dt_s, |offered| survival.feed(offered));
+        self.last_food_consumed = meal.accepted;
+        if meal.accepted > 0.0 {
+            let reward = self.config.reward.food_reward_per_unit * meal.accepted;
+            self.raise_reward(reward);
+            if let Some(position) = meal.position {
+                self.memory.remember(position);
             }
-            self.memory.remember(self.food.position);
         }
-        accepted
+        meal.accepted
+    }
+
+    /// Raise the reward trace and record only the amount the network actually
+    /// applied.
+    ///
+    /// [`Network::apply_reward`] returns the new trace, not the applied amount,
+    /// so the increase is measured around the call. When reward is disabled or
+    /// the trace is already saturated, nothing is reported.
+    fn raise_reward(&mut self, reward: f32) {
+        if !reward.is_finite() || reward <= 0.0 {
+            return;
+        }
+        let before = self.network.reward_trace();
+        let after = self.network.apply_reward(reward);
+        self.last_reward += (after - before).max(0.0);
     }
 
     fn apply_background(
@@ -911,7 +925,8 @@ pub fn build_organism(config: &OrganismConfig) -> Result<Organism, NetworkError>
         config.motor.filter_tau_ms,
         [forward_range.len(), left_range.len(), right_range.len()],
     );
-    let last_frame = sample_scene(&config.scene, body.position(), body.heading);
+    let world = World::new(config.world.clone()).map_err(NetworkError::InvalidProjection)?;
+    let last_frame = world.sample(body.position(), body.heading);
     let survival = SurvivalState::new(config.survival);
     let last_modulation = survival.modulation();
     let memory = SpatialMemoryState::new(config.memory);
@@ -937,17 +952,17 @@ pub fn build_organism(config: &OrganismConfig) -> Result<Organism, NetworkError>
             right_range,
         },
         body,
-        scene: config.scene,
+        world,
         readout,
         projections,
-        config: *config,
+        config: config.clone(),
         last_frame,
         last_rates: MotorRates::default(),
         last_drive: MotorDrive::default(),
         last_currents: ReceptorCurrents::default(),
         survival,
         memory,
-        food: config.food,
+        last_collision: false,
         last_modulation,
         last_memory_recall: MemoryRecall::default(),
         last_food_consumed: 0.0,
@@ -978,6 +993,7 @@ fn body_activity(body: &Body) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::{Bounds, FoodSource, LightSource};
 
     fn group_motor_ranges() -> MotorGroups {
         MotorGroups {
@@ -1141,14 +1157,8 @@ mod tests {
         let steering = |light: [f64; 2]| {
             let mut config = OrganismConfig::new(1_000);
             config.plasticity = false;
-            config.scene = SensoryScene {
-                light,
-                light_intensity: 1.0,
-                odour: [-2_000.0, -2_000.0],
-                odour_intensity: 0.0,
-                touch_x: 1.0e9,
-                touch_range: 0.0,
-            };
+            config.world = WorldConfig::empty();
+            config.world.lights = vec![LightSource::new(light, 1.0)];
             let mut organism = build_organism(&config).unwrap();
             let mut rng = Rng::new(11);
             let mut turn = 0.0f64;
@@ -1169,38 +1179,38 @@ mod tests {
     }
 
     #[test]
-    fn food_contact_feeds_only_inside_the_patch() {
+    fn food_contact_feeds_only_inside_the_source_radius() {
         let mut organism = build_organism(&OrganismConfig::new(100)).unwrap();
-        let patch = organism.food;
+        let source = organism.world.food()[0];
         let hunger = organism.survival.hunger;
 
-        organism.body.x = patch.position[0] + patch.radius + 1.0;
-        organism.body.y = patch.position[1];
+        organism.body.x = source.position[0] + source.radius + 1.0;
+        organism.body.y = source.position[1];
         assert_eq!(organism.try_feed(0.1), 0.0);
-        assert_eq!(organism.food.amount, patch.amount);
+        assert_eq!(organism.world.food()[0].amount, source.amount);
 
-        organism.body.x = patch.position[0];
-        organism.body.y = patch.position[1];
+        organism.body.x = source.position[0];
+        organism.body.y = source.position[1];
         let eaten = organism.try_feed(0.1);
         assert!(eaten > 0.0);
-        assert!(organism.food.amount < patch.amount);
+        assert!(organism.world.food()[0].amount < source.amount);
         assert!(organism.survival.food_eaten > 0.0);
         assert!(organism.survival.hunger < hunger);
         assert!(organism.survival.gut > 0.0);
 
-        // A full gut accepts nothing, so food stays in the patch.
+        // A full gut accepts nothing, so food stays in the source.
         organism.survival.gut = organism.survival.config().max_gut;
-        let left = organism.food.amount;
+        let left = organism.world.food()[0].amount;
         assert_eq!(organism.try_feed(0.1), 0.0);
-        assert_eq!(organism.food.amount, left);
+        assert_eq!(organism.world.food()[0].amount, left);
     }
 
     #[test]
-    fn feeding_raises_reward_and_records_food_memory() {
+    fn feeding_raises_reward_and_records_the_source_memory() {
         let mut organism = build_organism(&OrganismConfig::new(100)).unwrap();
-        let patch = organism.food;
-        organism.body.x = patch.position[0];
-        organism.body.y = patch.position[1];
+        let source = organism.world.food()[0];
+        organism.body.x = source.position[0];
+        organism.body.y = source.position[1];
 
         let trace_before = organism.network.reward_trace();
         let eaten = organism.try_feed(0.1);
@@ -1212,18 +1222,33 @@ mod tests {
             .memory
             .position()
             .expect("food should be remembered");
-        assert!((remembered[0] - patch.position[0]).abs() < 1e-6);
-        assert!((remembered[1] - patch.position[1]).abs() < 1e-6);
+        assert!((remembered[0] - source.position[0]).abs() < 1e-6);
+        assert!((remembered[1] - source.position[1]).abs() < 1e-6);
         assert!(organism.memory.strength() > 0.0);
     }
 
     #[test]
+    fn disabled_reward_reports_no_applied_reward() {
+        let mut config = OrganismConfig::new(100);
+        config.reward.enabled = false;
+        let mut organism = build_organism(&config).unwrap();
+        let source = organism.world.food()[0];
+        organism.body.x = source.position[0];
+        organism.body.y = source.position[1];
+
+        let eaten = organism.try_feed(0.1);
+        assert!(eaten > 0.0);
+        assert_eq!(organism.network.reward_trace(), 0.0);
+        assert_eq!(organism.last_reward, 0.0);
+    }
+
+    #[test]
     fn resting_raises_reward() {
-        let mut organism = build_organism(&OrganismConfig::new(100)).unwrap();
-        // Keep the fly away from food and put it below the rest-exit threshold
-        // so the step stays in the rest state.
-        organism.body.x = 10_000.0;
-        organism.body.y = 10_000.0;
+        let mut config = OrganismConfig::new(100);
+        config.world.food.clear();
+        let mut organism = build_organism(&config).unwrap();
+        // Put the fly below the rest-exit threshold so the step stays in the
+        // rest state. There is no food to confound the reward trace.
         organism.survival.energy = organism.survival.config().rest_enter_energy + 0.01;
         organism.survival.resting = true;
 
@@ -1241,16 +1266,8 @@ mod tests {
         let steering = |memory_at: [f64; 2]| {
             let mut config = OrganismConfig::new(1_000);
             config.plasticity = false;
-            config.food.amount = 0.0;
             config.memory.enabled = true;
-            config.scene = SensoryScene {
-                light: [0.0, 0.0],
-                light_intensity: 0.0,
-                odour: [0.0, 0.0],
-                odour_intensity: 0.0,
-                touch_x: 1.0e9,
-                touch_range: 0.0,
-            };
+            config.world = WorldConfig::empty();
             let mut organism = build_organism(&config).unwrap();
             for _ in 0..20 {
                 organism.memory.remember(memory_at);
@@ -1294,19 +1311,11 @@ mod tests {
         let mean_pathway_weight = |rewarded: bool| {
             let mut config = OrganismConfig::new(1_000);
             config.plasticity = true;
-            config.food.amount = 0.0;
             config.memory.enabled = false;
             config.reward.ltp_gain = 8.0;
             config.reward.ltd_gain = 0.0;
-            // Remove the scene so only the injected pairing drives the pools.
-            config.scene = SensoryScene {
-                light: [0.0, 0.0],
-                light_intensity: 0.0,
-                odour: [0.0, 0.0],
-                odour_intensity: 0.0,
-                touch_x: 1.0e9,
-                touch_range: 0.0,
-            };
+            // Empty world so only the injected pairing drives the pools.
+            config.world = WorldConfig::empty();
             let mut organism = build_organism(&config).unwrap();
             let odour = organism.receptors.odour_range.clone();
             let forward = organism.motors.forward_range.clone();
@@ -1366,6 +1375,43 @@ mod tests {
             rewarded > control + 0.5,
             "reward pairing should strengthen odour -> forward more: control {control:.3}, rewarded {rewarded:.3}"
         );
+    }
+
+    #[test]
+    fn collision_keeps_the_body_inside_the_world() {
+        let mut config = OrganismConfig::new(100);
+        config.world = WorldConfig::empty();
+        config.world.bounds = Bounds::new(-50.0, 50.0, -50.0, 50.0);
+        config.world.body_radius = 2.0;
+        let mut organism = build_organism(&config).unwrap();
+        organism.body.x = 100.0;
+        organism.body.y = 100.0;
+
+        let mut rng = Rng::new(13);
+        for _ in 0..50 {
+            for neuron in organism.motors.forward_range.clone() {
+                organism.network.add_external_current(neuron, 80.0).unwrap();
+            }
+            organism.step(&mut rng).unwrap();
+        }
+        assert!(organism.body.x <= 48.0 + 1e-9);
+        assert!(organism.body.y <= 48.0 + 1e-9);
+        assert!(organism.last_collision);
+    }
+
+    #[test]
+    fn world_food_depletes_and_regrows_during_organism_use() {
+        let mut config = OrganismConfig::new(100);
+        config.world = WorldConfig::empty();
+        config.world.food = vec![FoodSource::new([0.0, 0.0], 1.0, 2.0, 10.0, 1.0, 0.5, 1.0)];
+        let mut organism = build_organism(&config).unwrap();
+        let eaten = organism.try_feed(0.5);
+        assert!(eaten > 0.0);
+        let after_eating = organism.world.food()[0].amount;
+        assert!(after_eating < 1.0);
+
+        organism.world.step(1.0);
+        assert!(organism.world.food()[0].amount > after_eating);
     }
 
     #[test]
