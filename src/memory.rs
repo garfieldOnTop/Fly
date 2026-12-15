@@ -113,6 +113,15 @@ pub struct SpatialMemoryState {
     strength: f32,
 }
 
+/// Mutable state of a [`SpatialMemoryState`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpatialMemorySnapshot {
+    /// Remembered position `[x, y]`.
+    pub position: [f64; 2],
+    /// Current memory strength.
+    pub strength: f32,
+}
+
 impl SpatialMemoryState {
     /// Create an empty memory.
     ///
@@ -135,6 +144,35 @@ impl SpatialMemoryState {
     /// Configuration used by this memory.
     pub fn config(&self) -> &SpatialMemoryConfig {
         &self.config
+    }
+
+    /// Capture the mutable remembered position and strength.
+    pub fn snapshot(&self) -> SpatialMemorySnapshot {
+        SpatialMemorySnapshot {
+            position: self.position,
+            strength: self.strength,
+        }
+    }
+
+    /// Restore a remembered position and strength.
+    ///
+    /// # Errors
+    ///
+    /// Returns a short reason when the snapshot contains a non-finite position
+    /// or a strength outside `[0, max_strength]`.
+    pub fn restore(&mut self, snapshot: &SpatialMemorySnapshot) -> Result<(), &'static str> {
+        if !snapshot.position[0].is_finite() || !snapshot.position[1].is_finite() {
+            return Err("memory snapshot position must be finite");
+        }
+        if !snapshot.strength.is_finite()
+            || snapshot.strength < 0.0
+            || snapshot.strength > self.config.max_strength + 1e-6
+        {
+            return Err("memory snapshot strength is out of range");
+        }
+        self.position = snapshot.position;
+        self.strength = snapshot.strength.clamp(0.0, self.config.max_strength);
+        Ok(())
     }
 
     /// Current memory strength in `[0, max_strength]`.

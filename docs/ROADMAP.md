@@ -285,15 +285,68 @@ Known phase-6 limitations:
 - Tuning values are chosen for a watchable demo, not measured from a real fly or
   environment.
 
-## Phase 7 — Windows desktop integration
+## Phase 7 — Windows desktop integration (complete)
 
-- Transparent, borderless, always-on-desktop window.
-- Click-through mode.
-- Pause, hide, and optional start with Windows.
-- Reliable z-order/window-layer behaviour without destabilising the desktop.
-- Optional egui developer dashboard with brain, organism, and performance views.
-- Versioned, atomic, corruption-resistant saves.
-- Keep platform code isolated from the neural engine.
+Deliverables:
+
+- [x] Versioned, checksummed, atomic, corruption-resistant save format for the
+      whole organism (configuration, network, body, world, survival, memory,
+      motor filter, recent outputs, and RNG).
+- [x] Backup fallback (`.bak`) so a corrupt or truncated main save cannot lose the
+      last good state, plus a `.tmp`-then-rename write.
+- [x] Snapshot/restore hooks for the network, spatial memory, and RNG so a load
+      resumes the exact simulation.
+- [x] Platform-free library: saves and snapshots live in `src/save.rs` inside the
+      `#![forbid(unsafe_code)]` crate.
+- [x] `fly-desktop` binary with a small transparent, borderless, per-pixel-alpha
+      layered window that follows the fly.
+- [x] Desktop-layer parenting (WorkerW) with a topmost, non-activating fallback;
+      Explorer restart is detected and the overlay drops back to topmost.
+- [x] Click-through mode, hide/show, and pause/resume through global hotkeys.
+- [x] Optional start with Windows via an `HKCU\...\Run` entry, with install and
+      remove commands.
+- [x] Autosave on an interval, manual save, and save-on-quit.
+- [x] Procedural anti-aliased fly rendering (body, wings, legs, eyes, antennae,
+      shadow, pause badge); no image assets.
+- [x] Headless mode, deterministic smoke test, and a rotating log file.
+- [x] Tests for deterministic save/resume, preserved learned weights and memory,
+      checksum corruption, unknown version, truncation, bad magic, topology
+      mismatch, and backup fallback.
+- [x] Documentation of the format, the desktop layer, controls, and limits.
+
+Acceptance evidence:
+
+- `cargo test --all-targets` passes (116 tests: 97 unit + 2 binary + 17
+  integration).
+- `cargo clippy --all-targets -- -D warnings` is clean.
+- `fly-desktop --smoke-test` runs 500 steps and round-trips through
+  `save_to_bytes`/`load_from_bytes` with identical network and RNG state.
+- `fly-desktop --headless --seconds N` and a windowed `--frames N` run both start,
+  simulate, and stop cleanly; save→load across two processes resumes simulated
+  time and state.
+- The save is `DFLY`-magic, version `1`, length-prefixed, FNV-1a checksummed; a
+  flipped payload byte, unknown version, truncation, bad magic, and a removed
+  synapse are all rejected with a specific error.
+- A corrupt main save falls back to `.bak` and resumes the last good state.
+- `--install-startup` writes the expected `HKCU\...\Run` value and
+  `--remove-startup` deletes it.
+- The library crate still has `#![forbid(unsafe_code)]`; only the desktop binary
+  contains Win32 FFI.
+
+Known phase-7 limitations:
+
+- The overlay renders a small procedural sprite, not a sprite sheet or animated
+  wing biomechanics.
+- WorkerW parenting is an undocumented Windows trick; if Explorer does not expose
+  WorkerW, the overlay falls back to a topmost window instead of failing.
+- No egui developer dashboard yet; the phase-3 live terminal dashboard remains the
+  inspection tool, and an egui panel is deferred to phase 8.
+- Saves are whole-state snapshots, not an append-only journal or a schema
+  migration framework; unknown versions are rejected rather than upgraded.
+- The save checksum is FNV-1a (integrity against corruption), not a
+  cryptographic signature.
+- No multi-monitor DPI-aware placement beyond the primary work area.
+- Rendering is single-threaded software rasterisation.
 
 ## Phase 8 — Optimization and stabilization
 

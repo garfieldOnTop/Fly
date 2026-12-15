@@ -315,6 +315,20 @@ impl MotorReadout {
         }
     }
 
+    /// Raw filter state, used by the phase-7 save format.
+    pub(crate) fn raw_rates(&self) -> [f32; 3] {
+        self.rates
+    }
+
+    /// Restore raw filter state after rebuilding the organism.
+    pub(crate) fn restore_rates(&mut self, rates: [f32; 3]) -> Result<(), &'static str> {
+        if !rates.iter().all(|value| value.is_finite() && *value >= 0.0) {
+            return Err("motor readout rates must be finite and non-negative");
+        }
+        self.rates = rates;
+        Ok(())
+    }
+
     /// Clear the filter state.
     pub fn reset(&mut self) {
         self.rates = [0.0; 3];
@@ -387,6 +401,20 @@ impl Organism {
     /// Total synapse count.
     pub fn synapses(&self) -> usize {
         self.network.synapse_count()
+    }
+
+    /// Number of ambient-noise draws per step.
+    pub(crate) fn background_draws(&self) -> usize {
+        self.background_draws
+    }
+
+    /// Restore the ambient-noise draw count after rebuilding the organism.
+    pub(crate) fn restore_background_draws(&mut self, draws: usize) -> Result<(), &'static str> {
+        if draws == 0 {
+            return Err("background draw count must be positive");
+        }
+        self.background_draws = draws;
+        Ok(())
     }
 
     /// Apply receptor currents for one frame.

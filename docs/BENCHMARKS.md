@@ -1,4 +1,4 @@
-# Benchmarks — Phases 1–6
+# Benchmarks — Phases 1–7
 
 These are engineering measurements of the neural engine, not biological claims
 and not a guarantee for other machines. Re-run them on the machine that matters.
@@ -372,6 +372,47 @@ the observed 20–47× real-time range overlaps the phase-5 range and varies by 
 of percent between sessions on this machine. Larger worlds would need spatial
 indexing, which is not implemented.
 
+## Results — phase-7 persistence and desktop
+
+Phase 7 does not change the neural hot path. It adds snapshot capture, a binary
+save format, and a separate desktop binary. The useful measurements are save
+sizes and the fact that rendering and simulation are decoupled.
+
+Save sizes (`save_to_bytes`, `DFLY` v1) at seed 42 after a short run:
+
+| Organism | Synapses | Save size |
+| --- | --- | --- |
+| 100 neurons | 1,562 | 54,232 bytes (~53 KiB) |
+| 1,000 neurons | 16,123 | 535,459 bytes (~523 KiB) |
+| 10,000 neurons | 162,589 | 5,360,485 bytes (~5.1 MiB) |
+
+The save is dominated by the packed synapse array (each synapse stores pre, post,
+weight, kind, and delay). The network's dynamic arrays and the delay ring add a
+bounded amount per neuron and per delay slot. A `.bak` is kept alongside, so the
+on-disk footprint is roughly twice the table value after the second save.
+
+Smoke test and determinism:
+
+- `fly-desktop --smoke-test` runs 500 steps at 100 neurons, encodes and decodes a
+  53,950-byte save, and asserts identical network and RNG state.
+- `--headless --seconds 2` then `--headless --seconds 1` on the same file resumes
+  at 3.0 s simulated time in the second process, so cross-process resume works.
+- A windowed `--frames 3 --no-save` run creates the layered window, renders three
+  frames, and exits cleanly.
+
+Desktop overhead:
+
+- The overlay window is `--size` pixels square (default 96×96). The software
+  rasteriser only touches pixels inside each ellipse's bounding box.
+- The render loop targets `--fps` (default 60) and advances the simulation by
+  wall-clock elapsed time with a per-frame cap (`--max-steps-per-frame`, default
+  256 steps), so rendering frame drops do not alter simulation semantics.
+- Win32 calls (`UpdateLayeredWindow`, `SetWindowPos`, hotkey registration) run
+  once per frame or once at startup; they are not in the neural loop.
+
+These are functional measurements, not a throughput regression: the engine
+numbers in the phase-1–6 tables still apply to the simulation itself.
+
 ## Target check
 
 The brief's initial goals include 10,000 neurons, 250k–500k synapses, 30–60
@@ -382,14 +423,16 @@ simulation updates per second, ~1 GB RAM, and lightweight rendering.
 | 10,000 neurons | Benchmarked |
 | 250k–500k synapses | 500k benchmarked |
 | 30–60 updates/s | Exceeded at the neural-step level (16k steps/s); rendering and desktop overhead are not implemented yet |
-| ~1 GB RAM | ~13 MiB for the network at 10k/500k, ~8.2 MiB for the 10k organism |
-| Lightweight rendering | Not implemented (phase 7) |
+| ~1 GB RAM | ~13 MiB for the network at 10k/500k, ~8.2 MiB for the 10k organism, ~5.1 MiB save at 10k neurons |
+| Lightweight rendering | Implemented as a small software-rasterised layered overlay in phase 7 |
 
 At `dt = 0.25 ms`, real-time simulation needs 4,000 steps/s. The network achieves
 about 16.2k steps/s with STDP, and the full 10k closed-loop organism reaches
 about 15k steps/s. Body, sensors, motor decoding, survival, reward, and memory are
-already inside those organism numbers; rendering and desktop integration are not.
-Phase 8 will profile the whole application once the overlay exists.
+already inside those organism numbers. Phase 7 adds a separate overlay process and
+whole-state saves; those run outside the neural timing loop, and the desktop
+overhead is bounded to one layered-window update per rendered frame. Phase 8 will
+profile the whole application end to end.
 
 ## Caveats
 
@@ -407,7 +450,8 @@ Phase 8 will profile the whole application once the overlay exists.
 - The organism world is a reduced 2D environment. Its path is a demonstration that
   the loop works, not evidence of navigation or insect cognition. Phase 6 adds
   lights, distributed food, obstacles, surfaces, and collision, but still no
-  images, odour diffusion, articulated biomechanics, or desktop rendering. Phase 5
+  images, odour diffusion, or articulated biomechanics. Phase 7 adds a small
+  software-rendered desktop sprite, not a physics-based fly model. Phase 5
   adds reduced reward learning and memory, but the conditioning probe is noisy and
   does not establish insect-like associative cognition.
 - Organism wall time includes world sampling (light, odour, touch), collision,

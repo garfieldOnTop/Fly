@@ -24,6 +24,24 @@ impl Rng {
         }
     }
 
+    /// Current raw generator state.
+    ///
+    /// This is the exact value needed to resume a deterministic simulation.
+    pub fn state(&self) -> u64 {
+        self.state
+    }
+
+    /// Recreate a generator from a previously exported state.
+    ///
+    /// Returns `None` for zero, which is not a valid xorshift state.
+    pub fn from_state(state: u64) -> Option<Self> {
+        if state == 0 {
+            None
+        } else {
+            Some(Self { state })
+        }
+    }
+
     /// Next raw 64-bit value.
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.state;

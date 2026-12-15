@@ -269,6 +269,55 @@ impl fmt::Display for NetworkError {
 
 impl std::error::Error for NetworkError {}
 
+/// Complete mutable state of a [`Network`].
+///
+/// The group layout and synapse topology must match the network being restored;
+/// weights and all dynamic state may differ. This is the unit used by the
+/// phase-7 save format.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetworkSnapshot {
+    /// Simulation timestep in ms.
+    pub dt_ms: f32,
+    /// Maximum supported delay in steps.
+    pub max_delay_steps: usize,
+    /// Neuron groups, saved for validation against the rebuilt network.
+    pub groups: Vec<NeuronGroup>,
+    /// Packed synapses, including current weights.
+    pub synapses: Vec<Synapse>,
+    /// Membrane potentials in mV.
+    pub v: Vec<f32>,
+    /// Decaying synaptic currents in mV.
+    pub i_syn: Vec<f32>,
+    /// External currents awaiting the next step, in mV.
+    pub i_ext: Vec<f32>,
+    /// Remaining refractory time in ms.
+    pub refractory_remaining: Vec<f32>,
+    /// Time of the most recent spike per neuron, in ms.
+    pub last_spike_time: Vec<f64>,
+    /// Cumulative spike count per neuron.
+    pub spike_count: Vec<u32>,
+    /// Presynaptic STDP traces.
+    pub pre_trace: Vec<f32>,
+    /// Postsynaptic STDP traces.
+    pub post_trace: Vec<f32>,
+    /// Delayed event ring, laid out as `[slot][neuron]`.
+    pub delay_buf: Vec<f32>,
+    /// Current slot in the delayed event ring.
+    pub delay_cursor: usize,
+    /// Learning configuration.
+    pub learning: LearningConfig,
+    /// Cumulative learning counters.
+    pub learning_stats: LearningStats,
+    /// Current reward trace.
+    pub reward_trace: f32,
+    /// Neurons that spiked in the most recent step.
+    pub last_spikes: Vec<u32>,
+    /// Simulated time in ms.
+    pub time_ms: f64,
+    /// Completed simulation steps.
+    pub step_count: u64,
+}
+
 /// A sparse spiking neural network with LIF neurons and STDP.
 #[derive(Debug)]
 pub struct Network {
@@ -1020,6 +1069,171 @@ impl Network {
             + self.incoming_indices.capacity() * size_of::<u32>()
             + self.delay_buf.capacity() * size_of::<f32>()
             + self.last_spikes.capacity() * size_of::<u32>()
+    }
+
+    /// Capture every piece of mutable network state.
+    pub fn snapshot(&self) -> NetworkSnapshot {
+        NetworkSnapshot {
+            dt_ms: self.dt_ms,
+            max_delay_steps: self.max_delay_steps,
+            groups: self.groups.clone(),
+            synapses: self.synapses.clone(),
+            v: self.v.clone(),
+            i_syn: self.i_syn.clone(),
+            i_ext: self.i_ext.clone(),
+            refractory_remaining: self.refractory_remaining.clone(),
+            last_spike_time: self.last_spike_time.clone(),
+            spike_count: self.spike_count.clone(),
+            pre_trace: self.pre_trace.clone(),
+            post_trace: self.post_trace.clone(),
+            delay_buf: self.delay_buf.clone(),
+            delay_cursor: self.delay_cursor,
+            learning: self.learning,
+            learning_stats: self.learning_stats,
+            reward_trace: self.reward_trace,
+            last_spikes: self.last_spikes.clone(),
+            time_ms: self.time_ms,
+            step_count: self.step_count,
+        }
+    }
+
+    /// Restore mutable state from a snapshot.
+    ///
+    /// The snapshot must describe the same group layout, neuron count, synapse
+    /// topology, timestep, and delay window as this network. Weights and all
+    /// dynamic state are replaced. The CSR tables are rebuilt afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns a short reason when the snapshot is malformed or does not match
+    /// this network.
+    pub fn restore(&mut self, snapshot: &NetworkSnapshot) -> Result<(), &'static str> {
+        if snapshot.dt_ms != self.dt_ms {
+            return Err("snapshot timestep does not match network");
+        }
+        if snapshot.max_delay_steps != self.max_delay_steps {
+            return Err("snapshot delay window does not match network");
+        }
+        if snapshot.groups != self.groups {
+            return Err("snapshot group layout does not match network");
+        }
+        if snapshot.synapses.len() != self.synapses.len() {
+            return Err("snapshot synapse count does not match network");
+        }
+        for (saved, current) in snapshot.synapses.iter().zip(&self.synapses) {
+            if saved.pre != current.pre
+                || saved.post != current.post
+                || saved.kind != current.kind
+                || saved.delay_steps != current.delay_steps
+            {
+                return Err("snapshot synapse topology does not match network");
+            }
+            if !saved.weight.is_finite() || saved.weight < 0.0 {
+                return Err("snapshot contains an invalid synapse weight");
+            }
+        }
+
+        let n = self.n;
+        for (name, values) in [
+            ("membrane potential", &snapshot.v),
+            ("synaptic current", &snapshot.i_syn),
+            ("external current", &snapshot.i_ext),
+            ("refractory time", &snapshot.refractory_remaining),
+            ("presynaptic trace", &snapshot.pre_trace),
+            ("postsynaptic trace", &snapshot.post_trace),
+        ] {
+            if values.len() != n {
+                return Err(match name {
+                    "membrane potential" => "snapshot membrane potential count does not match",
+                    "synaptic current" => "snapshot synaptic current count does not match",
+                    "external current" => "snapshot external current count does not match",
+                    "refractory time" => "snapshot refractory count does not match",
+                    "presynaptic trace" => "snapshot presynaptic trace count does not match",
+                    _ => "snapshot postsynaptic trace count does not match",
+                });
+            }
+            if !values.iter().all(|value| value.is_finite()) {
+                return Err(match name {
+                    "membrane potential" => "snapshot contains a non-finite membrane potential",
+                    "synaptic current" => "snapshot contains a non-finite synaptic current",
+                    "external current" => "snapshot contains a non-finite external current",
+                    "refractory time" => "snapshot contains a non-finite refractory time",
+                    "presynaptic trace" => "snapshot contains a non-finite presynaptic trace",
+                    _ => "snapshot contains a non-finite postsynaptic trace",
+                });
+            }
+        }
+        if snapshot
+            .refractory_remaining
+            .iter()
+            .any(|value| *value < 0.0)
+        {
+            return Err("snapshot contains a negative refractory time");
+        }
+        if snapshot
+            .pre_trace
+            .iter()
+            .chain(&snapshot.post_trace)
+            .any(|value| *value < 0.0)
+        {
+            return Err("snapshot contains a negative STDP trace");
+        }
+        if snapshot.last_spike_time.len() != n
+            || !snapshot
+                .last_spike_time
+                .iter()
+                .all(|value| value.is_finite() || *value == f64::NEG_INFINITY)
+        {
+            return Err("snapshot last-spike times are invalid");
+        }
+        if snapshot.spike_count.len() != n {
+            return Err("snapshot spike-count count does not match");
+        }
+        if snapshot.delay_buf.len() != self.max_delay_steps * n
+            || !snapshot.delay_buf.iter().all(|value| value.is_finite())
+        {
+            return Err("snapshot delay buffer is invalid");
+        }
+        if snapshot.delay_cursor >= self.max_delay_steps {
+            return Err("snapshot delay cursor is out of range");
+        }
+        if snapshot.learning.validate().is_err() {
+            return Err("snapshot learning configuration is invalid");
+        }
+        if !snapshot.reward_trace.is_finite() || snapshot.reward_trace < 0.0 {
+            return Err("snapshot reward trace is invalid");
+        }
+        if !snapshot.time_ms.is_finite() || snapshot.time_ms < 0.0 {
+            return Err("snapshot time is invalid");
+        }
+        if snapshot
+            .last_spikes
+            .iter()
+            .any(|&neuron| neuron as usize >= n)
+        {
+            return Err("snapshot spike index is out of range");
+        }
+
+        self.synapses = snapshot.synapses.clone();
+        self.v = snapshot.v.clone();
+        self.i_syn = snapshot.i_syn.clone();
+        self.i_ext = snapshot.i_ext.clone();
+        self.refractory_remaining = snapshot.refractory_remaining.clone();
+        self.last_spike_time = snapshot.last_spike_time.clone();
+        self.spike_count = snapshot.spike_count.clone();
+        self.pre_trace = snapshot.pre_trace.clone();
+        self.post_trace = snapshot.post_trace.clone();
+        self.delay_buf = snapshot.delay_buf.clone();
+        self.delay_cursor = snapshot.delay_cursor;
+        self.learning = snapshot.learning;
+        self.learning_stats = snapshot.learning_stats;
+        self.reward_trace = snapshot.reward_trace;
+        self.last_spikes = snapshot.last_spikes.clone();
+        self.time_ms = snapshot.time_ms;
+        self.step_count = snapshot.step_count;
+        self.csr_dirty = true;
+        self.rebuild_csr();
+        Ok(())
     }
 
     // ---------------------------------------------------------------------

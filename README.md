@@ -3,17 +3,18 @@
 One autonomous, biologically inspired digital fruit fly that will live on the
 Windows desktop.
 
-> **Status: Phase 6 complete — environment.**
+> **Status: Phase 7 complete — Windows desktop integration.**
 > The repository contains a working spiking neural network with a reusable
 > 100 / 1,000 / 10,000-neuron circuit (phases 1–2), a physical 2D body,
 > receptor encoders for vision, odour, and touch, a filtered motor readout, and
 > a deterministic closed sensorimotor loop (phase 3), plus hunger, energy,
 > feeding, rest, and metabolism (phase 4), reward-modulated STDP with a
-> remembered food location (phase 5), and a bounded world with lights,
-> distributed regrowing food, obstacles, surfaces, occlusion, and collision
-> (phase 6).
-> There is **no desktop overlay or persistence yet**. Those are later phases and
-> are marked as TODO below.
+> remembered food location (phase 5), a bounded world with lights, distributed
+> regrowing food, obstacles, surfaces, occlusion, and collision (phase 6), and a
+> Windows desktop overlay with versioned, atomic, corruption-resistant saves
+> (phase 7).
+> There is **no egui developer dashboard yet**; it is deferred to phase 8 and
+> marked as TODO below.
 
 This is a biologically *inspired* simulation, not a complete biological fly,
 not a claim of insect cognition, and not proof of consciousness. The neuron and
@@ -63,6 +64,19 @@ See [Scientific honesty](#scientific-honesty).
 - **Closed-loop demo** (`fly-organism`) that walks the fly around the world from
   sensor input alone, with a live terminal dashboard (path, sensors, motor rates,
   hunger, energy) and a final world-aware ASCII map with per-group statistics.
+- **Versioned, atomic saves** (`src/save.rs`) that persist the whole organism —
+  configuration, network weights and dynamic state, body, world, survival,
+  memory, motor filter, recent outputs, and RNG — with a `DFLY` header, a
+  format version, a length prefix, and an FNV-1a checksum. Writes go to `.tmp`,
+  the previous save is kept as `.bak`, and loading falls back to the backup when
+  the main file is corrupt or truncated. A restored organism resumes the exact
+  deterministic simulation.
+- **Windows desktop overlay** (`fly-desktop`): a small transparent, borderless,
+  per-pixel-alpha layered window that follows the fly, drawn with a procedural
+  anti-aliased rasteriser. It parents itself to the desktop `WorkerW` window when
+  available and falls back to a topmost, non-activating popup otherwise; global
+  hotkeys pause/resume, hide/show, toggle click-through, save, and quit. Optional
+  start with Windows writes an `HKCU\...\Run` entry.
 - **Survival physiology** — hunger rises over time and with activity, energy
   drains with movement and recovers during rest, food is ingested on contact and
   processed through the gut, and rest has hysteresis. These states modulate
@@ -83,7 +97,7 @@ See [Scientific honesty](#scientific-honesty).
 - **Multi-seed stability sweep** (`brain-stability`) with explicit pass/fail
   criteria for silence, hyperactivity, inactivity, and weight collapse.
 - **10,000-neuron / 500,000-synapse benchmark** with timing and memory report.
-- **108 automated tests** covering LIF integration, firing/reset/refractory,
+- **116 automated tests** covering LIF integration, firing/reset/refractory,
   synaptic sign, delay timing, current decay, STDP order and bounds,
   reward-gated excitation, unscaled inhibition, reward-trace decay, CSR wiring,
   RNG determinism, validation errors, circuit scaling, body integration, sensor
@@ -92,10 +106,13 @@ See [Scientific honesty](#scientific-honesty).
   modulation, memory encoding/decay/recall, sleep consolidation, reward-driven
   strengthening of an odour → forward pathway, world validation, light and odour
   attenuation, occlusion, odour leakage, touch, collision, food depletion and
-  regrowth, and world snapshots.
-- **Zero external crate dependencies** in phases 1–6. Dependencies will be
+  regrowth, world snapshots, deterministic save/resume, preserved learned
+  weights and memory, checksum corruption, unknown versions, truncation, bad
+  magic, topology mismatch, and backup fallback.
+- **Zero external crate dependencies** in phases 1–7. Dependencies will be
   added only when a phase needs them.
-- **No `unsafe` code** (`#![forbid(unsafe_code)]`).
+- **No `unsafe` code in the library** (`#![forbid(unsafe_code)]`). Win32 FFI
+  exists only in the `fly-desktop` binary, which is compiled separately.
 
 ## Explicitly not implemented yet
 
@@ -113,12 +130,12 @@ These are TODO, not hidden or faked:
 | Reward-modulated STDP, odour conditioning | Implemented in phase 5 |
 | Spatial food memory and sleep consolidation | Implemented in phase 5 (one position, no map) |
 | Full reinforcement learning / dopamine model | TODO — deliberately out of scope; the reward trace is a reduced scalar |
-| Persisted world, memory, and survival state | TODO — phase 7; phase 6 snapshots the world in memory only |
-| Transparent desktop window, click-through, startup | TODO — phase 7 |
-| Persistence and versioned saves | TODO — phase 7 |
-| egui developer dashboard | TODO — phase 7/8 |
+| Persisted world, memory, and survival state | Implemented in phase 7 (`src/save.rs`) |
+| Transparent desktop window, click-through, startup | Implemented in phase 7 (`fly-desktop`; WorkerW with topmost fallback) |
+| Persistence and versioned saves | Implemented in phase 7 (`DFLY` v1, checksummed, atomic, backup fallback) |
+| egui developer dashboard | TODO — phase 8; the phase-3 live terminal dashboard is the current inspector |
 | Rayon parallelism, GPU rendering, optimizations | TODO — phase 8 |
-| Fly sprite assets and animation | TODO — phase 7 |
+| Fly sprite assets and animation | Implemented in phase 7 as a procedural rasteriser; no image assets |
 
 The neural engine, body, receptors, and survival layer have **no rendering or
 Windows dependency**. They can be tested headlessly and embedded in the later
@@ -215,6 +232,58 @@ cargo run --release --bin fly-organism -- --duration 20 --live --speed 0
   `--no-memory` disables spatial memory while leaving reward intact. The final
   report shows the reward trace, rewarded-update count, remembered position and
   strength, and the recall currents.
+
+### Desktop overlay
+
+```text
+cargo run --release --bin fly-desktop
+cargo run --release --bin fly-desktop -- --console
+cargo run --release --bin fly-desktop -- --frames 3 --no-save --console
+cargo run --release --bin fly-desktop -- --headless --seconds 10
+cargo run --release --bin fly-desktop -- --smoke-test
+cargo run --release --bin fly-desktop -- --install-startup
+cargo run --release --bin fly-desktop -- --remove-startup
+```
+
+The default run hides the console, loads `%APPDATA%\DesktopFly\fly.dfly` (or
+starts a new 1,000-neuron organism), and shows a small transparent fly that
+follows the simulated body across the primary work area. It is borderless,
+per-pixel alpha, and click-through by default. It tries to parent itself to the
+desktop `WorkerW` window; if that is unavailable it becomes a topmost,
+non-activating popup instead. It autosaves every 60 s and on quit.
+
+Global hotkeys:
+
+| Hotkey | Action |
+| --- | --- |
+| `Ctrl+Alt+P` | pause / resume |
+| `Ctrl+Alt+H` | hide / show |
+| `Ctrl+Alt+C` | toggle click-through |
+| `Ctrl+Alt+S` | save now |
+| `Ctrl+Alt+Q` | quit and save |
+
+Useful options:
+
+- `--no-load` ignores an existing save and starts fresh.
+- `--no-save` runs without writing (handy for experiments).
+- `--save-path PATH` chooses the save file.
+- `--autosave-seconds S` changes the autosave interval (`0` disables).
+- `--fps N`, `--max-steps-per-frame N`, `--seconds S`, `--frames N` control the
+  loop and let you stop a run deterministically.
+- `--size PX` changes the overlay size (default 96).
+- `--no-click-through`, `--hidden`, `--paused` change the initial state.
+- `--headless` simulates without any window (useful on servers or in CI).
+- `--smoke-test` runs a 500-step deterministic save/load check and exits.
+- `--install-startup` / `--remove-startup` add or remove the `HKCU\...\Run`
+  entry that starts the fly with Windows.
+- `--console` keeps the console visible.
+
+The save format is `magic "DFLY" | version u16 | payload length u64 | FNV-1a
+checksum u32 | payload`. Writes go to a sibling `.tmp`, the previous file is
+kept as `.bak`, and loading falls back to `.bak` when the main file is missing or
+corrupt. Unknown versions are rejected rather than guessed at. Save sizes are
+roughly 53 KiB at 100 neurons, 523 KiB at 1,000 neurons, and 5.1 MiB at 10,000
+neurons.
 
 ### Odour-conditioning demo
 
@@ -347,6 +416,7 @@ src/
   memory.rs               spatial food memory, decay, consolidation, recall
   organism.rs             nine-group organism, world sampling, motor readout
   monitoring.rs           snapshots, connectivity, weights, activity traces
+  save.rs                 versioned, atomic, checksummed organism saves
   rng.rs                  deterministic xorshift64* RNG
   brain/
     neuron.rs             LIF parameters and neuron kinds
@@ -359,6 +429,12 @@ src/
     stability.rs          multi-seed stability sweep
     organism.rs           closed-loop world, survival, learning, memory demo
     conditioning.rs       rewarded vs control odour-conditioning demo
+    desktop/
+      main.rs             fly-desktop CLI, windowed/headless loops, startup
+      app.rs              session load/save/autosave/advance
+      overlay.rs          layered window, WorkerW, hotkeys, positioning
+      render.rs           procedural anti-aliased fly rasteriser
+      win32.rs            hand-written Win32 FFI (binary only)
 tests/
   neural_network.rs       public-API behavioural specification
 docs/
@@ -396,6 +472,13 @@ answers “does the circuit scale?”, the other answers “how fast is the engi
 the upper synapse target?”. Details and caveats:
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+Phase 7 adds persistence and a desktop overlay, not new neural throughput. Save
+sizes are about 53 KiB (100 neurons), 523 KiB (1,000 neurons), and 5.1 MiB
+(10,000 neurons). The overlay is a 96×96 software-rasterised layered window
+updated once per rendered frame (60 FPS by default); the simulation is decoupled
+from rendering by a capped per-frame catch-up, so a slow frame cannot make the
+brain stall or run unbounded.
+
 These are engineering measurements, not biological claims. The 1 GB RAM budget
 is far from exhausted. GPU acceleration is not used or needed yet.
 
@@ -432,6 +515,14 @@ is far from exhausted. GPU acceleration is not used or needed yet.
   are circles or axis-aligned rectangles; collision is positional correction plus
   speed damping, not impulse physics. Food is a scalar amount per source, and
   surfaces can be felt but not landed on or gripped.
+- The save format is a **whole-state snapshot**, not an event log or a schema
+  migration system. It stores an FNV-1a checksum to detect corruption, not a
+  cryptographic signature, and it rejects unknown versions rather than upgrading
+  them.
+- The desktop overlay is a **small software-rendered sprite**, not a physics-based
+  fly model or a full-screen compositor. WorkerW parenting is an undocumented
+  Windows behaviour; when it is unavailable the overlay falls back to a topmost
+  popup. The overlay never feeds anything back into the simulation.
 - The motor readout is a **filtered spike-rate decode**, not a muscle,
   biomechanical wing model, or flight aerodynamics.
 - Survival is a **reduced physiological model**, not a metabolic or
@@ -467,12 +558,13 @@ is far from exhausted. GPU acceleration is not used or needed yet.
 - [x] **Phase 6 — Environment:** bounded 2D world, distributed depleting and
   regrowing food, lights with occlusion, obstacles, surfaces, touch, collision,
   and world-state ownership/snapshots.
-- [ ] **Phase 7 — Desktop:** transparent borderless overlay, click-through,
-  pause/hide, startup, persistence, optional dashboard.
+- [x] **Phase 7 — Desktop:** transparent borderless Windows overlay,
+  click-through, pause/hide, startup entry, versioned atomic saves, procedural
+  rendering, platform code isolated from the neural engine.
 - [ ] **Phase 8 — Optimization:** profiling, long-run stability, memory and
-  rendering optimisation.
+  rendering optimisation, optional egui dashboard.
 
-Phases 2–6 are complete. Their acceptance evidence, tuning assumptions, and open
+Phases 2–7 are complete. Their acceptance evidence, tuning assumptions, and open
 limitations are recorded in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Documentation

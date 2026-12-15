@@ -1,13 +1,14 @@
-# Architecture — Phases 1–6
+# Architecture — Phases 1–7
 
 This document explains what is implemented, why it is built this way, and where
 the model stops being biological. It is the engineering companion to the code.
 
 ## 1. Scope
 
-Phases 1–6 provide a headless spiking neural network, a reusable circuit, a
+Phases 1–7 provide a headless spiking neural network, a reusable circuit, a
 closed sensorimotor organism, slow survival physiology, reduced learning and
-memory, and a navigable 2D world:
+memory, a navigable 2D world, and a Windows desktop overlay with persistent,
+versioned saves:
 
 - leaky integrate-and-fire (LIF) neurons,
 - delayed excitatory and inhibitory synapses,
@@ -21,17 +22,21 @@ memory, and a navigable 2D world:
 - one remembered food position whose recall biases visual receptor input,
 - a bounded world with lights, distributed regrowing food, solid obstacles,
   non-solid surfaces, occlusion, touch, and collision,
-- deterministic simulation, group-level inspection, and stability tooling.
+- deterministic simulation, group-level inspection, and stability tooling,
+- a checksummed, atomic save format for the whole organism,
+- a transparent, borderless, click-through Windows overlay.
 
-It does **not** contain a renderer, a Windows overlay, persistence, or a
-dashboard. Those arrive in later phases. The neural engine, body, senses,
-survival layer, memory, and world form a standalone library (`src/lib.rs`) with
-no platform code.
+The library (`src/lib.rs`) still contains **no** renderer, Windows code,
+persistence-side desktop logic, or dashboard. Saves (`src/save.rs`) are ordinary
+library code. Win32 FFI lives only in the `fly-desktop` binary
+(`src/bin/desktop/`), which compiles separately from the `#![forbid(unsafe_code)]`
+library.
 
 ## 2. Layering
 
 ```text
-binaries (main.rs, brain_bench.rs, stability.rs, organism.rs, conditioning.rs)
+binaries (main.rs, brain_bench.rs, stability.rs, organism.rs, conditioning.rs,
+          desktop/main.rs)
             │
             ▼
 organism (world → senses → spiking network → motor readout → body)
@@ -464,11 +469,15 @@ close to being challenged (~13 MiB at 10k/500k).
   strength bias visual receptor input. It is separate from the network, never
   writes a motor command, and is not a cognitive map. Keep it inside the
   simulation, with no LLM.
-- **Persistence (phase 7):** serialize weights, traces, membrane state, time,
-  group definitions, and RNG state with a versioned format and atomic replace.
-- **Dashboard (phase 7/8):** read-only inspection that cannot stall the
-  simulation. The network already exposes per-neuron voltage, spike counts,
-  rates, degrees, weights, and learning counters.
+- **Persistence (phase 7, implemented):** `save.rs` serializes the configuration,
+  weights, traces, membrane state, body, world, survival, memory, motor filter,
+  recent outputs, and RNG state with a versioned, checksummed format and an atomic
+  `.tmp`→rename write plus a `.bak` fallback.
+- **Desktop and dashboard (phase 7/8):** the `fly-desktop` binary owns the Win32
+  overlay, hotkeys, and startup entry; it only reads organism state. A read-only
+  egui dashboard is still deferred to phase 8. The network already exposes
+  per-neuron voltage, spike counts, rates, degrees, weights, and learning
+  counters for such a viewer.
 
 ## 15. Default parameters
 
@@ -1366,3 +1375,138 @@ are representative rather than precise.
 - There is no renderer, camera, sprite, or desktop overlay.
 - Default geometry, gains, and scales are demo tuning choices, not measurements
   from a real environment.
+
+## 23. Phase 7 persistence and desktop integration
+
+### 23.1 Two boundaries
+
+Phase 7 adds two things that must not leak into the simulation:
+
+1. **Persistence** — `src/save.rs`, ordinary library code inside
+   `#![forbid(unsafe_code)]`.
+2. **Desktop presentation** — `src/bin/desktop/`, a separate binary that owns all
+   Win32 FFI.
+
+The dependency direction is one-way: the binary depends on the library; the
+library never depends on the binary, the window, or the filesystem beyond an
+explicitly passed path. This keeps the neural engine headless, testable, and
+platform-free.
+
+### 23.2 Snapshot and restore
+
+To persist a running simulation, the private state of the network, memory, motor
+filter, and RNG must be readable without exposing mutable internals. Phase 7 adds
+narrow snapshot/restore APIs:
+
+| Type | New API |
+| --- | --- |
+| `Network` | `NetworkSnapshot`, `snapshot()`, `restore()` |
+| `SpatialMemoryState` | `SpatialMemorySnapshot`, `snapshot()`, `restore()` |
+| `Rng` | `state()`, `from_state()` |
+| `MotorReadout` | `raw_rates()`, `restore_rates()` (crate-private) |
+| `Organism` | `background_draws()`, `restore_background_draws()` (crate-private) |
+
+`Network::restore` validates the timestep, delay window, group layout, synapse
+count and per-synapse topology, array lengths, finiteness, ranges, and learning
+config before replacing state, then marks the CSR tables dirty and rebuilds them.
+A restore that does not match the rebuilt network fails instead of producing a
+subtly wrong brain.
+
+### 23.3 Save format
+
+The file layout is deliberately small and dependency-free:
+
+```text
+magic "DFLY" (4 bytes)
+version u16
+payload length u64
+FNV-1a checksum u32 (over the payload)
+payload bytes
+```
+
+The payload is a little-endian, length-prefixed binary encoding of:
+
+- `OrganismConfig` (neurons, seed, timestep, plasticity flag, body, senses,
+  motor, drive, survival, reward, memory, and the full `WorldConfig`);
+- `NetworkSnapshot` (groups, packed synapses with weights, membrane and synaptic
+  state, refractory timers, spike times/counts, STDP traces, delay ring, learning
+  config and stats, reward trace, last spikes, time, step count);
+- body pose and distance; world snapshot (time and per-source food amounts);
+- survival state; memory snapshot; motor filter state; RNG state; ambient draw
+  count; and the most recent frame, rates, drive, currents, collision flag,
+  modulation, recall, consumed food, and applied reward.
+
+Loading rebuilds the organism from the saved configuration, restores the network
+and every dynamic component, and rejects trailing or short payloads. A malformed
+length, invalid boolean, bad enum tag, non-finite value, or out-of-range state is
+an error, not a silent clamp.
+
+### 23.4 Atomicity and corruption resistance
+
+`save_organism` writes the new bytes to `<path>.tmp` and flushes them, moves the
+existing file to `<path>.bak`, and renames the temporary file into place. If the
+final rename fails, the backup is restored so the previous save survives.
+`load_organism` tries the main file first and falls back to `<path>.bak` when the
+main file is missing, truncated, corrupt, checksum-mismatched, or from an unknown
+version. Unknown versions are rejected, never guessed at.
+
+FNV-1a is used as a fast integrity check against corruption, not as a security
+primitive.
+
+### 23.5 Desktop overlay
+
+`fly-desktop` is the only target with `unsafe` code. It hand-writes the small
+subset of Win32 it needs (`win32.rs`) instead of pulling in a dependency:
+
+- `RegisterClassExW` / `CreateWindowExW` for a `WS_POPUP` window with
+  `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (plus `WS_EX_TRANSPARENT`
+  for click-through);
+- a 32-bit top-down DIB and `UpdateLayeredWindow` with `ULW_ALPHA` for per-pixel
+  alpha;
+- `RegisterHotKey` for global controls;
+- `SystemParametersInfoW(SPI_GETWORKAREA)` to map world coordinates into the
+  primary work area with a margin;
+- `RegOpenKeyExW` / `RegSetValueExW` / `RegDeleteValueW` for the optional startup
+  entry.
+
+**Z-order strategy.** The overlay first tries to parent itself to the `WorkerW`
+window behind the desktop icons (the `Progman` `0x052C` trick plus an
+`EnumWindows` search). When that succeeds it behaves like part of the wallpaper.
+When WorkerW is unavailable it instead becomes a topmost, non-activating popup.
+Each frame it checks whether its parent still exists; if Explorer restarted and
+the parent vanished, it detaches and drops back to topmost. The overlay never
+touches Explorer's window ordering directly.
+
+**Rendering.** `render.rs` is a tiny software rasteriser. It draws anti-aliased
+ellipses for shadow, wings, legs, abdomen with stripes, thorax, head, eyes,
+antennae, and an optional pause badge into premultiplied BGRA, then
+`UpdateLayeredWindow` composites it. There are no image assets. The wing spread
+and alpha follow speed and a time-driven flap phase; energy desaturates the body.
+
+**Loop decoupling.** The window loop pumps messages, advances the simulation by
+the elapsed wall time with a per-frame step cap, renders, and sleeps to hold the
+target FPS. Rendering is therefore slack: a slow frame drops wall-clock progress
+but cannot make the brain run unbounded.
+
+### 23.6 Controls and startup
+
+Global hotkeys: `Ctrl+Alt+P` pause/resume, `Ctrl+Alt+H` hide/show,
+`Ctrl+Alt+C` toggle click-through, `Ctrl+Alt+S` save now, `Ctrl+Alt+Q` quit and
+save. `--install-startup` writes
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DesktopFly` pointing at the
+current executable; `--remove-startup` deletes it. The default save is
+`%APPDATA%\DesktopFly\fly.dfly`, autosave is 60 s, the default organism is 1,000
+neurons, and rendering targets 60 FPS.
+
+### 23.7 Phase-7 limitations
+
+- The sprite is procedural, not an asset pipeline or animated wing physics.
+- WorkerW parenting is undocumented and may differ across Windows builds; the
+  topmost fallback is the guaranteed path.
+- Placement uses the primary work area, without per-monitor DPI handling.
+- Saves are whole snapshots with no schema migration; unknown versions are
+  rejected.
+- The checksum is integrity-only.
+- There is no egui dashboard yet; the live terminal dashboard remains the
+  inspector until phase 8.
+

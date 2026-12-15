@@ -4,7 +4,7 @@
 //! phases. Phases 1–2 provide the neural substrate; phase 3 adds the body,
 //! receptors, and closed sensorimotor loop; phase 4 adds slow survival
 //! physiology; phase 5 adds reward-modulated plasticity and food memory;
-//! **phase 6 adds a navigable 2D world**:
+//! phase 6 adds a navigable 2D world; **phase 7 adds versioned persistence**:
 //!
 //! * leaky integrate-and-fire (LIF) neurons,
 //! * sparse, delay-aware synapses,
@@ -17,11 +17,12 @@
 //! * hunger, energy, feeding, rest, and metabolism as input-side modulation,
 //! * a remembered food location that biases visual receptor input,
 //! * a bounded world with distributed food, regrowth, obstacles, surfaces,
-//!   lights, occlusion, touch, and collision.
+//!   lights, occlusion, touch, and collision,
+//! * versioned, checksummed, atomic saves of the whole organism.
 //!
-//! The neural engine, body, survival layer, memory, and world have no dependency
-//! on rendering, Windows, or any other platform code. The desktop shell and
-//! persistence are added in later phases and are intentionally absent here.
+//! The neural engine, body, survival layer, memory, world, and save format have
+//! no dependency on rendering, Windows, or any other platform code. The desktop
+//! overlay lives only in the separate `fly-desktop` binary.
 //!
 //! ## Scientific honesty
 //!
@@ -36,6 +37,7 @@
 //! cargo run --release
 //! cargo run --release --bin fly-organism -- --duration 20
 //! cargo run --release --bin fly-conditioning
+//! cargo run --release --bin fly-desktop -- --smoke-test
 //! cargo test
 //! cargo run --release --bin brain-bench -- --steps 500
 //! ```
@@ -50,20 +52,23 @@ pub mod memory;
 pub mod monitoring;
 pub mod organism;
 pub mod rng;
+pub mod save;
 pub mod senses;
 pub mod survival;
 pub mod world;
 
 pub use body::{wrap_angle, Body, BodyConfig, MotorDrive, MotorRates};
 pub use brain::learning::{LearningConfig, LearningStats, RewardConfig};
-pub use brain::network::{GroupId, Network, NetworkError, RandomProjection, StepReport};
+pub use brain::network::{
+    GroupId, Network, NetworkError, NetworkSnapshot, RandomProjection, StepReport,
+};
 pub use brain::neuron::{NeuronKind, NeuronParams};
 pub use brain::plasticity::StdpParams;
 pub use brain::synapse::{Synapse, SynapseKind};
 pub use circuit::{
     build_circuit, Circuit, CircuitConfig, CircuitGroups, DriveConfig, ProjectionReport,
 };
-pub use memory::{MemoryRecall, SpatialMemoryConfig, SpatialMemoryState};
+pub use memory::{MemoryRecall, SpatialMemoryConfig, SpatialMemorySnapshot, SpatialMemoryState};
 pub use monitoring::{
     connectivity_summary, group_snapshots, weight_summary, ActivityTrace, ConnectivitySummary,
     GroupSnapshot, WeightSummary,
@@ -73,6 +78,7 @@ pub use organism::{
     OrganismDriveConfig, ReceptorGroups,
 };
 pub use rng::Rng;
+pub use save::{load_from_bytes, load_organism, save_organism, save_to_bytes, SaveError};
 pub use senses::{receptor_currents, ReceptorCurrents, SenseConfig, SensorFrame};
 pub use survival::{SurvivalConfig, SurvivalModulation, SurvivalState};
 pub use world::{
