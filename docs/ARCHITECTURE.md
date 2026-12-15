@@ -1510,3 +1510,118 @@ neurons, and rendering targets 60 FPS.
 - There is no egui dashboard yet; the live terminal dashboard remains the
   inspector until phase 8.
 
+## 24. Phase 8 profiling, instrumentation, and stabilization
+
+Phase 8 adds measurement and one hot-loop rewrite. It does not change the neuron
+model, the wiring, the step order, or the save format.
+
+### 24.1 Full-application profiler
+
+`fly-profile` (`src/bin/profile.rs`) is the measurement tool. It has two modes:
+
+1. **Profile** — builds a seed-42 organism, warms it up, times whole
+   `Organism::step` calls end to end, then replays the public step sequence with a
+   timer around each stage, and finally measures save/load size and timing.
+2. **Soak** — runs one organism per seed for a long simulated duration and checks
+   invariants at a fixed step interval.
+
+The timed replica covers survival modulation, world sampling, receptor
+injection, memory recall, background drive, the network step, motor readout,
+body integration, collision, feeding, food regrowth, survival update, and memory
+update. The private rest reward is a scalar update and is not timed separately,
+and the replica does not write the same cached output fields as `step`, so its
+sum is an optimistic bound. The whole-step number is authoritative.
+
+CPU speed on a loaded desktop drifts during a run, which makes one pass of the
+replica unreliable. The profiler therefore repeats the phase pass (default 3,
+`--phase-repeats`) and reports the fastest whole pass. Even so, absolute times
+vary by more than 2× between windows on a busy machine.
+
+### 24.2 Measured hot path and changes
+
+The baseline profile showed the network step at 82% of the replica at 1,000
+neurons and 97% at 10,000. With background drive included, the 10,000-neuron
+shares settle at about 95% network, 3% background, and under 1% for world
+sampling and every other stage. The network step was therefore the only useful
+optimization target.
+
+Changes in `src/brain/network.rs`:
+
+- `integrate_neurons` takes per-group slices of `v`, `i_syn`, `i_ext`,
+  `refractory_remaining`, `last_spike_time`, and `spike_count`, then zips them.
+  This removes six indexed accesses (and their bounds checks) per neuron and
+  makes the spike index `group start + offset` explicit.
+- `decay_synaptic_currents` and `deliver_scheduled_currents` use slice loops
+  instead of per-neuron indexing; the delay cursor wraps with a compare and
+  reset instead of a modulo.
+- `schedule_spikes` relies on the constructor check that
+  `1 <= delay_steps <= max_delay_steps` and on a cursor in
+  `0..max_delay_steps`, so the delay slot needs one conditional subtract instead
+  of a modulo per synapse.
+- `add_external_current_range` validates a range and a current once, then adds
+  through a slice. Tonic drive, receptor pools, and memory recall use it in place
+  of one checked call per neuron.
+
+Every change preserves the arithmetic order per neuron and the same RNG calls,
+so seeded runs are unchanged. The deterministic tests pass without edits.
+
+The range API is the one change that did not move the measured needle:
+background drive is dominated by its Poisson draws, and stayed at about 3.8 µs
+per step at 10,000 neurons before and after. It was kept because it removes
+thousands of redundant validations and reads more directly.
+
+### 24.3 Desktop instrumentation
+
+`fly-desktop --stats` (with `--stats-interval S`, default 10) makes the window
+loop accumulate frames, simulation steps, render time, and frame time over each
+window. Every interval it prints and appends to the log:
+
+```text
+stats: 60.0 fps | 4001 sim steps/s | 1.00x real time | render 0.31 ms | frame 0.93 ms | rss 8.73 MiB | network heap 0.67 MiB | sim 10.0 s
+```
+
+- FPS and steps/s are window averages, not instantaneous samples.
+- The real-time factor is `steps_per_second × dt`.
+- Render time is measured around `Overlay::render`; frame time includes the
+  simulation and excludes the pacing sleep.
+- Working set comes from `GetProcessMemoryInfo` in the desktop binary; the
+  network heap is `Network::memory_bytes_estimate`.
+- A final line is emitted at exit if at least one frame was rendered in the
+  last window.
+
+The flag is opt-in so an ordinary background run does not grow the log.
+
+### 24.4 Soak invariants
+
+`fly-profile --soak --seeds N --seconds S --check-every M` builds one organism
+per seed and checks:
+
+- body position, heading, speed, and turn rate are finite, and speed is
+  non-negative;
+- hunger and energy stay in `0..=1`, and gut stays in `0..=max_gut`;
+- memory strength stays in `0..=max_strength` and its position is finite;
+- every food source stays within `0..=capacity`;
+- the reward trace is finite and non-negative, and network time is finite and
+  non-negative;
+- every membrane potential and synaptic current is finite, and presynaptic
+  traces are finite and non-negative;
+- the final mean weight is finite and within `0.1×..10×` of the initial mean.
+
+A failure prints the seed, step, and reason, and the process exits nonzero. The
+check copies a network snapshot (proportional to neurons plus synapses), so
+multi-hour runs should raise `--check-every`.
+
+### 24.5 Budgets and limitations
+
+At 1,000 neurons the window loop holds 60 FPS and 1.00× real time with a 0.9 ms
+frame and an 8.7 MiB working set; at 10,000 neurons it holds 60 FPS and 1.00×
+with a 5.3–6.4 ms frame and 14.6 MiB. Real time needs 4,000 steps/s; measured
+capacity is about 167k steps/s at 1k and 8.4k–13.5k at 10k, so simulation uses
+roughly 2.5% of one core at 1k and 30–48% at 10k. The 1 GB budget is not close to
+being reached.
+
+The engine is still single-threaded. Given that headroom, Rayon and GPU work
+would be speculative complexity, so they remain TODO. The egui dashboard also
+remains TODO; the terminal dashboard and the statistics line cover inspection
+for now.
+

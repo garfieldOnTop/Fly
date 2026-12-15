@@ -425,22 +425,18 @@ impl Organism {
     pub fn apply_senses(&mut self, frame: &SensorFrame) -> Result<(), NetworkError> {
         let currents = receptor_currents(frame, &self.config.senses);
         self.last_currents = currents;
-        for neuron in self.receptors.vision_left_range.clone() {
-            self.network
-                .add_external_current(neuron, currents.vision_left_mv)?;
-        }
-        for neuron in self.receptors.vision_right_range.clone() {
-            self.network
-                .add_external_current(neuron, currents.vision_right_mv)?;
-        }
-        for neuron in self.receptors.odour_range.clone() {
-            self.network
-                .add_external_current(neuron, currents.odour_mv)?;
-        }
-        for neuron in self.receptors.touch_range.clone() {
-            self.network
-                .add_external_current(neuron, currents.touch_mv)?;
-        }
+        self.network.add_external_current_range(
+            self.receptors.vision_left_range.clone(),
+            currents.vision_left_mv,
+        )?;
+        self.network.add_external_current_range(
+            self.receptors.vision_right_range.clone(),
+            currents.vision_right_mv,
+        )?;
+        self.network
+            .add_external_current_range(self.receptors.odour_range.clone(), currents.odour_mv)?;
+        self.network
+            .add_external_current_range(self.receptors.touch_range.clone(), currents.touch_mv)?;
         Ok(())
     }
 
@@ -453,14 +449,16 @@ impl Organism {
         let recall = self.memory.recall(self.body.position(), self.body.heading);
         self.last_memory_recall = recall;
         if recall.left_mv > 0.0 {
-            for neuron in self.receptors.vision_left_range.clone() {
-                self.network.add_external_current(neuron, recall.left_mv)?;
-            }
+            self.network.add_external_current_range(
+                self.receptors.vision_left_range.clone(),
+                recall.left_mv,
+            )?;
         }
         if recall.right_mv > 0.0 {
-            for neuron in self.receptors.vision_right_range.clone() {
-                self.network.add_external_current(neuron, recall.right_mv)?;
-            }
+            self.network.add_external_current_range(
+                self.receptors.vision_right_range.clone(),
+                recall.right_mv,
+            )?;
         }
         Ok(())
     }
@@ -556,7 +554,15 @@ impl Organism {
         self.last_reward += (after - before).max(0.0);
     }
 
-    fn apply_background(
+    /// Apply one step of ambient drive.
+    ///
+    /// Tonic currents bias the processing, inhibitory, and motor populations;
+    /// random Poisson kicks target the local excitatory pool. [`Organism::step`]
+    /// calls this after the receptor currents and before the network step, so a
+    /// caller that replays the step sequence (for profiling) can time it
+    /// separately. `background_gain` is normally
+    /// [`SurvivalModulation::background_gain`].
+    pub fn apply_background(
         &mut self,
         rng: &mut Rng,
         background_gain: f32,
@@ -574,25 +580,22 @@ impl Organism {
             let group = self.network.group(local).expect("built above");
             (group.start, group.len())
         };
-        for neuron in self.network.group(local).expect("built above").range() {
+        let inhibitory_range = self.network.group(inhibitory).expect("built above").range();
+        self.network.add_external_current_range(
+            local_start..local_start + local_len,
+            self.config.drive.local_tonic_mv * gain,
+        )?;
+        self.network.add_external_current_range(
+            inhibitory_range,
+            self.config.drive.inhibitory_tonic_mv * gain,
+        )?;
+        for range in [
+            self.motors.forward_range.clone(),
+            self.motors.left_range.clone(),
+            self.motors.right_range.clone(),
+        ] {
             self.network
-                .add_external_current(neuron, self.config.drive.local_tonic_mv * gain)?;
-        }
-        for neuron in self.network.group(inhibitory).expect("built above").range() {
-            self.network
-                .add_external_current(neuron, self.config.drive.inhibitory_tonic_mv * gain)?;
-        }
-        for neuron in self.motors.forward_range.clone() {
-            self.network
-                .add_external_current(neuron, self.config.drive.motor_tonic_mv * gain)?;
-        }
-        for neuron in self.motors.left_range.clone() {
-            self.network
-                .add_external_current(neuron, self.config.drive.motor_tonic_mv * gain)?;
-        }
-        for neuron in self.motors.right_range.clone() {
-            self.network
-                .add_external_current(neuron, self.config.drive.motor_tonic_mv * gain)?;
+                .add_external_current_range(range, self.config.drive.motor_tonic_mv * gain)?;
         }
 
         let probability = self.config.drive.background_hz * self.network.dt_ms() / 1000.0;

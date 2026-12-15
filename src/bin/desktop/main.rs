@@ -101,6 +101,8 @@ struct Options {
     paused: bool,
     overlay_size: i32,
     keep_console: bool,
+    stats: bool,
+    stats_interval: f64,
     help: bool,
 }
 
@@ -126,6 +128,8 @@ impl Default for Options {
             paused: false,
             overlay_size: 96,
             keep_console: false,
+            stats: false,
+            stats_interval: 10.0,
             help: false,
         }
     }
@@ -163,6 +167,10 @@ impl Options {
                 "--paused" => options.paused = true,
                 "--size" => options.overlay_size = parse_value(&mut args, "--size")?,
                 "--console" => options.keep_console = true,
+                "--stats" => options.stats = true,
+                "--stats-interval" => {
+                    options.stats_interval = parse_value(&mut args, "--stats-interval")?
+                }
                 other => return Err(format!("unknown argument '{other}'")),
             }
         }
@@ -191,6 +199,9 @@ impl Options {
         }
         if options.overlay_size < 32 {
             return Err("--size must be at least 32 pixels".to_string());
+        }
+        if !options.stats_interval.is_finite() || options.stats_interval <= 0.0 {
+            return Err("--stats-interval must be positive".to_string());
         }
         Ok(options)
     }
@@ -236,6 +247,8 @@ fn print_help() {
            --paused                 start paused\n\
            --size PX                overlay size in pixels (default 96)\n\
            --console                keep the console visible\n\
+           --stats                  log render FPS and simulation rate periodically\n\
+           --stats-interval S       seconds between statistics lines (default 10)\n\
            --help                   show this help\n\
          \n\
          Global hotkeys:\n\
@@ -285,6 +298,10 @@ fn run_windowed(options: &Options) -> Result<(), String> {
         overlay.set_visible(false);
     }
 
+    let sim_dt = f64::from(session.organism.network.dt_ms()) / 1000.0;
+    let mut stats = options
+        .stats
+        .then(|| StatsWindow::new(sim_dt, session.steps));
     let frame_time = Duration::from_secs_f64(1.0 / options.fps);
     let mut running = true;
     let mut last_frame = Instant::now();
@@ -339,8 +356,20 @@ fn run_windowed(options: &Options) -> Result<(), String> {
             session.sim_accumulator = 0.0;
         }
 
+        let render_start = Instant::now();
         overlay.render(&session.organism, session.paused, session.sim_time_s);
         frames += 1;
+        if let Some(stats) = stats.as_mut() {
+            stats.record(render_start.elapsed(), now.elapsed());
+            if stats.due(options.stats_interval) {
+                stats.report(
+                    session.steps,
+                    session.sim_time_s,
+                    session.organism.network.memory_bytes_estimate(),
+                    "stats",
+                );
+            }
+        }
         if let Some(limit) = options.frames {
             if frames >= limit {
                 running = false;
@@ -358,11 +387,87 @@ fn run_windowed(options: &Options) -> Result<(), String> {
         }
     }
 
+    if let Some(stats) = stats.as_mut() {
+        if stats.frames > 0 {
+            stats.report(
+                session.steps,
+                session.sim_time_s,
+                session.organism.network.memory_bytes_estimate(),
+                "stats (final)",
+            );
+        }
+    }
+
     if !options.no_save {
         session.save()?;
     }
     println!("{}", session.summary());
     Ok(())
+}
+
+/// Wall-clock counters for the `--stats` instrumentation.
+///
+/// Frames and simulation steps are accumulated per window, so the reported
+/// rates reflect sustained behaviour instead of one slow frame. Render time is
+/// measured around `Overlay::render`; frame time also includes simulation and
+/// excludes the sleep that paces the loop.
+struct StatsWindow {
+    sim_dt: f64,
+    started: Instant,
+    frames: u64,
+    steps_base: u64,
+    render: Duration,
+    frame: Duration,
+}
+
+impl StatsWindow {
+    fn new(sim_dt: f64, steps: u64) -> Self {
+        Self {
+            sim_dt,
+            started: Instant::now(),
+            frames: 0,
+            steps_base: steps,
+            render: Duration::ZERO,
+            frame: Duration::ZERO,
+        }
+    }
+
+    fn record(&mut self, render: Duration, frame: Duration) {
+        self.frames += 1;
+        self.render += render;
+        self.frame += frame;
+    }
+
+    fn due(&self, interval_s: f64) -> bool {
+        self.started.elapsed().as_secs_f64() >= interval_s
+    }
+
+    fn report(&mut self, steps_now: u64, sim_time_s: f64, memory_bytes: usize, label: &str) {
+        let elapsed = self.started.elapsed().as_secs_f64().max(1e-9);
+        let frames = self.frames.max(1) as f64;
+        let steps = steps_now.saturating_sub(self.steps_base);
+        let fps = self.frames as f64 / elapsed;
+        let steps_per_s = steps as f64 / elapsed;
+        let realtime = steps_per_s * self.sim_dt;
+        let render_ms = self.render.as_secs_f64() * 1000.0 / frames;
+        let frame_ms = self.frame.as_secs_f64() * 1000.0 / frames;
+        let heap_mib = memory_bytes as f64 / (1024.0 * 1024.0);
+        let rss = working_set_bytes()
+            .map(|bytes| format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "n/a".to_string());
+        let line = format!(
+            "{label}: {fps:.1} fps | {steps_per_s:.0} sim steps/s | {realtime:.2}x real time | \
+             render {render_ms:.2} ms | frame {frame_ms:.2} ms | rss {rss} | \
+             network heap {heap_mib:.2} MiB | sim {sim_time_s:.1} s"
+        );
+        println!("{line}");
+        append_log(&line);
+        self.started = Instant::now();
+        self.frames = 0;
+        self.steps_base = steps_now;
+        self.render = Duration::ZERO;
+        self.frame = Duration::ZERO;
+    }
 }
 
 fn run_smoke_test() -> Result<(), String> {

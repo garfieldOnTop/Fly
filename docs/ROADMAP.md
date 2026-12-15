@@ -316,7 +316,7 @@ Deliverables:
 
 Acceptance evidence:
 
-- `cargo test --all-targets` passes (116 tests: 97 unit + 2 binary + 17
+- `cargo test --all-targets` passes (117 tests: 97 unit + 2 binary + 18
   integration).
 - `cargo clippy --all-targets -- -D warnings` is clean.
 - `fly-desktop --smoke-test` runs 500 steps and round-trips through
@@ -348,14 +348,80 @@ Known phase-7 limitations:
 - No multi-monitor DPI-aware placement beyond the primary work area.
 - Rendering is single-threaded software rasterisation.
 
-## Phase 8 — Optimization and stabilization
+## Phase 8 — Optimization and stabilization (complete)
 
-- Profile the full application, not only the network.
-- Optimize the measured hot paths.
-- Long-running stability tests (hours, multiple seeds).
-- Memory and CPU budgets verified against the 1 GB target.
-- Rendering FPS and simulation frequency instrumentation.
-- Fix leaks, drift, and edge cases.
+Deliverables:
+
+- [x] Full-application profiler (`fly-profile`): whole-organism throughput, a
+      timed replica of every public `Organism::step` stage, and save/load size
+      and timing.
+- [x] Long-run soak mode with invariant checks: finite body and network state,
+      bounded hunger/energy/gut/memory/food, bounded reward trace, and a
+      non-collapsed mean weight.
+- [x] Optimization of the measured hot path (the network step): slice/zip
+      integration, slice current decay and delivery, and a conditional subtract
+      instead of a per-synapse modulo in spike scheduling.
+- [x] A validated range-input API for population-wide external currents (tonic
+      drive and receptor pools), with bounds and finiteness checked once.
+- [x] Runtime instrumentation in `fly-desktop` behind `--stats`: render FPS,
+      simulation steps/s, real-time factor, render and frame milliseconds,
+      process working set, and network heap estimate.
+- [x] Memory and CPU budgets checked against 1 GB, 60 FPS, and 4,000 steps/s.
+- [x] Stability runs over hours of simulated time and multiple seeds.
+- [x] README, ARCHITECTURE, BENCHMARKS, and ROADMAP updated for phase 8.
+
+Acceptance evidence:
+
+- Profile at 1,000 neurons (release, best of five 60 s runs): 5.99 µs/step,
+  ~166,900 steps/s, 41.7× real time. Phase shares: network 77.3%, background
+  drive 6.6%, world sampling 6.5%, and every other stage at or below 1.5%.
+- Profile at 10,000 neurons: the network is 94.6% of the step, background drive
+  3.2%, world sampling 0.7%. Whole-step throughput measured between 8.4k and
+  13.5k steps/s (2.1–3.4× real time) depending on machine load; the desktop loop
+  still held 60 FPS and 1.00× real time.
+- Before/after network optimization (minimum of three runs each, same session,
+  change stashed for the "before" column):
+
+  | Step | Before | After | Change |
+  | --- | --- | --- | --- |
+  | 1k network | 4.58 µs | 2.97 µs | −35% |
+  | 1k whole organism | 8.25 µs | 6.46 µs | −22% |
+  | 10k network | 38.84 µs | 27.24 µs | −30% |
+  | 10k whole organism | 83.93 µs | 73.98 µs | −12% |
+
+- `fly-desktop --stats` at 1,000 neurons: 60 FPS, ~4,000 sim steps/s, 1.00× real
+  time, 0.3 ms render, 0.9 ms frame, 8.7 MiB working set, 0.67 MiB network heap.
+  At 10,000 neurons: 60 FPS, ~4,000 steps/s, 1.00×, 0.3 ms render, 5.3–6.4 ms
+  frame, 14.6 MiB working set, 8.24 MiB network heap.
+- Soak: 1k × 3 seeds × 60 s and 10k × 1 seed × 60 s pass with zero invariant
+  failures; 1k × 2 seeds × 3,600 s simulated (14.4M steps each) also pass. Mean
+  weight drift was +5.3–5.5% after 60 s and +13.6% / +13.9% after one simulated
+  hour, inside the guarded 0.1×–10× range and not runaway.
+- Working set stayed flat while a one-hour simulated soak ran; there is no
+  per-step growth.
+- Save/load at 1k: 535 KB, encode 1.6 ms, decode 4.0 ms, write 6.2 ms, load
+  14.7 ms. At 10k: 5.36 MB, encode 14.6 ms, decode 206 ms, write 43 ms, load
+  212 ms.
+- `cargo test --all-targets` passes (117 tests), and
+  `cargo clippy --all-targets -- -D warnings` is clean.
+
+Known phase-8 limitations:
+
+- Wall times vary by more than 2× with background CPU load on this machine; the
+  numbers above are representative, not exact. The profiler reports the fastest
+  of several timed phase passes, while whole-step throughput is authoritative.
+- The phase replica does not time the rest reward, a scalar update, and its
+  phases are measured in a separate pass, so the sum of phases is an optimistic
+  bound rather than the measured whole-step average.
+- Background drive is dominated by its random draws. Replacing per-neuron tonic
+  calls with the range API did not measurably change it (about 3.8 µs at 10k);
+  the API was kept for simpler, redundant-validation-free code.
+- The engine remains single-threaded. The measured headroom makes Rayon and GPU
+  work unnecessary, so they stay TODO rather than being added speculatively.
+- The egui developer dashboard remains TODO; the phase-3 live terminal dashboard
+  and the new statistics line are the inspection tools.
+- Soak tests check invariants and weight bounds, not behavioural correctness or
+  biological plausibility.
 
 ## Non-negotiable rules
 

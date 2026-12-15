@@ -18,6 +18,7 @@ pub type HDC = *mut c_void;
 pub type HBITMAP = *mut c_void;
 pub type HGDIOBJ = *mut c_void;
 pub type HKEY = *mut c_void;
+pub type HANDLE = *mut c_void;
 pub type LRESULT = isize;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
@@ -158,11 +159,36 @@ pub struct BlendFunction {
     pub alpha_format: u8,
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub struct ProcessMemoryCounters {
+    pub cb: u32,
+    pub page_fault_count: u32,
+    pub peak_working_set_size: usize,
+    pub working_set_size: usize,
+    pub quota_peak_paged_pool_usage: usize,
+    pub quota_paged_pool_usage: usize,
+    pub quota_peak_non_paged_pool_usage: usize,
+    pub quota_non_paged_pool_usage: usize,
+    pub pagefile_usage: usize,
+    pub peak_pagefile_usage: usize,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
     pub fn GetConsoleWindow() -> HWND;
     pub fn GetLastError() -> u32;
+    pub fn GetCurrentProcess() -> HANDLE;
+}
+
+#[link(name = "psapi")]
+extern "system" {
+    pub fn GetProcessMemoryInfo(
+        process: HANDLE,
+        counters: *mut ProcessMemoryCounters,
+        size: u32,
+    ) -> i32;
 }
 
 #[link(name = "user32")]
@@ -287,4 +313,17 @@ extern "system" {
 /// Convert a Rust string to a null-terminated UTF-16 buffer.
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Current process working set in bytes, for the `--stats` memory line.
+///
+/// This includes the rendered overlay buffers as well as the simulation, so it
+/// is the number to compare against the memory budget.
+pub fn working_set_bytes() -> Option<usize> {
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..ProcessMemoryCounters::default()
+    };
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.working_set_size)
 }

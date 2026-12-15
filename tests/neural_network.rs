@@ -427,3 +427,16 @@ fn external_current_only_lasts_one_step() {
     net.step();
     assert_eq!(net.external_current(0), Some(0.0));
 }
+
+#[test]
+fn external_current_range_adds_to_every_neuron() {
+    let mut net = two_excitatory_neurons();
+    net.add_external_current_range(0..2, 3.5).unwrap();
+    assert_eq!(net.external_current(0), Some(3.5));
+    assert_eq!(net.external_current(1), Some(3.5));
+    assert!(net.add_external_current_range(0..3, 1.0).is_err());
+    let start = 2usize;
+    let end = 1usize;
+    assert!(net.add_external_current_range(start..end, 1.0).is_err());
+    assert!(net.add_external_current_range(0..2, f32::NAN).is_err());
+}

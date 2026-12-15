@@ -592,37 +592,62 @@ impl Network {
     }
 
     fn deliver_scheduled_currents(&mut self) {
-        let base = self.delay_cursor * self.n;
-        for neuron in 0..self.n {
-            self.i_syn[neuron] += self.delay_buf[base + neuron];
-            self.delay_buf[base + neuron] = 0.0;
+        let n = self.n;
+        let base = self.delay_cursor * n;
+        let (i_syn, delay_buf) = (&mut self.i_syn, &mut self.delay_buf);
+        for (current, scheduled) in i_syn.iter_mut().zip(&mut delay_buf[base..base + n]) {
+            *current += *scheduled;
+            *scheduled = 0.0;
         }
-        self.delay_cursor = (self.delay_cursor + 1) % self.max_delay_steps;
+        self.delay_cursor += 1;
+        if self.delay_cursor == self.max_delay_steps {
+            self.delay_cursor = 0;
+        }
     }
 
     fn integrate_neurons(&mut self) {
+        let dt_ms = self.dt_ms;
+        let time_ms = self.time_ms;
         for group in &self.groups {
             let params = group.params;
-            for neuron in group.range() {
-                if self.refractory_remaining[neuron] > 0.0 {
-                    self.refractory_remaining[neuron] =
-                        (self.refractory_remaining[neuron] - self.dt_ms).max(0.0);
+            let start = group.start;
+            let range = group.range();
+            // Per-group slices keep the inner loop bounds-check free: zipping the
+            // parallel SoA arrays means the compiler no longer indexes six
+            // separate vectors with one unchecked position.
+            let v = &mut self.v[range.clone()];
+            let i_syn = &self.i_syn[range.clone()];
+            let i_ext = &self.i_ext[range.clone()];
+            let refractory = &mut self.refractory_remaining[range.clone()];
+            let last_spike_time = &mut self.last_spike_time[range.clone()];
+            let spike_count = &mut self.spike_count[range];
+            let last_spikes = &mut self.last_spikes;
+            for (offset, (((((voltage, syn), ext), refractory), spike_time), count)) in v
+                .iter_mut()
+                .zip(i_syn)
+                .zip(i_ext)
+                .zip(refractory)
+                .zip(last_spike_time)
+                .zip(spike_count)
+                .enumerate()
+            {
+                if *refractory > 0.0 {
+                    *refractory = (*refractory - dt_ms).max(0.0);
                     continue;
                 }
 
-                let voltage = self.v[neuron];
-                let current = self.i_syn[neuron] + self.i_ext[neuron];
-                let dv = (self.dt_ms / params.tau_m) * (-(voltage - params.v_rest) + current);
-                let mut next = (voltage + dv).max(params.v_min);
+                let current = *syn + *ext;
+                let dv = (dt_ms / params.tau_m) * (-(*voltage - params.v_rest) + current);
+                let mut next = (*voltage + dv).max(params.v_min);
 
                 if next >= params.v_threshold {
                     next = params.v_reset;
-                    self.refractory_remaining[neuron] = params.refractory_ms;
-                    self.last_spike_time[neuron] = self.time_ms;
-                    self.spike_count[neuron] = self.spike_count[neuron].saturating_add(1);
-                    self.last_spikes.push(neuron as u32);
+                    *refractory = params.refractory_ms;
+                    *spike_time = time_ms;
+                    *count = count.saturating_add(1);
+                    last_spikes.push((start + offset) as u32);
                 }
-                self.v[neuron] = next;
+                *voltage = next;
             }
         }
     }
@@ -630,8 +655,8 @@ impl Network {
     fn decay_synaptic_currents(&mut self) {
         for group in &self.groups {
             let decay = decay_factor(self.dt_ms, group.params.tau_syn);
-            for neuron in group.range() {
-                self.i_syn[neuron] *= decay;
+            for current in &mut self.i_syn[group.range()] {
+                *current *= decay;
             }
         }
     }
@@ -748,15 +773,23 @@ impl Network {
     }
 
     fn schedule_spikes(&mut self) {
+        let n = self.n;
+        let cursor = self.delay_cursor;
+        let max_delay = self.max_delay_steps;
         for spike_index in 0..self.last_spikes.len() {
             let neuron = self.last_spikes[spike_index] as usize;
             let start = self.outgoing_offsets[neuron] as usize;
             let end = self.outgoing_offsets[neuron + 1] as usize;
             for index in start..end {
                 let synapse = &self.synapses[self.outgoing_indices[index] as usize];
-                let slot = (self.delay_cursor + usize::from(synapse.delay_steps) - 1)
-                    % self.max_delay_steps;
-                self.delay_buf[slot * self.n + synapse.post as usize] += synapse.signed_weight();
+                // `delay_steps` is validated to 1..=max_delay_steps and `cursor`
+                // is in 0..max_delay_steps, so the sum is less than 2 * max and
+                // one conditional subtract replaces a per-synapse modulo.
+                let mut slot = cursor + usize::from(synapse.delay_steps) - 1;
+                if slot >= max_delay {
+                    slot -= max_delay;
+                }
+                self.delay_buf[slot * n + synapse.post as usize] += synapse.signed_weight();
             }
         }
     }
@@ -779,6 +812,38 @@ impl Network {
             return Err(NetworkError::InvalidCurrent { current });
         }
         self.i_ext[neuron] += current;
+        Ok(())
+    }
+
+    /// Add one current (mV) to every neuron in `range` for the next step.
+    ///
+    /// This is the range form of [`Network::add_external_current`]: it validates
+    /// the range and the current once, then adds through a slice. Tonic drive and
+    /// receptor pools cover whole contiguous groups, so they use this instead of
+    /// one checked call per neuron.
+    pub fn add_external_current_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        current: f32,
+    ) -> Result<(), NetworkError> {
+        if range.start > range.end {
+            return Err(NetworkError::NeuronOutOfRange {
+                index: range.start,
+                neurons: self.n,
+            });
+        }
+        if range.end > self.n {
+            return Err(NetworkError::NeuronOutOfRange {
+                index: range.end,
+                neurons: self.n,
+            });
+        }
+        if !current.is_finite() {
+            return Err(NetworkError::InvalidCurrent { current });
+        }
+        for value in &mut self.i_ext[range] {
+            *value += current;
+        }
         Ok(())
     }
 

@@ -1,7 +1,8 @@
-# Benchmarks — Phases 1–7
+# Benchmarks — Phases 1–8
 
-These are engineering measurements of the neural engine, not biological claims
-and not a guarantee for other machines. Re-run them on the machine that matters.
+These are engineering measurements of the neural engine and the desktop
+application, not biological claims and not a guarantee for other machines.
+Re-run them on the machine that matters.
 
 ## Environment
 
@@ -38,6 +39,12 @@ cargo run --release --bin fly-organism -- --neurons 1000 --duration 60 --no-food
 cargo run --release --bin fly-organism -- --neurons 1000 --duration 180 --no-food
 cargo run --release --bin fly-conditioning
 cargo run --release --bin fly-conditioning -- --trials 12 --train-steps 20
+cargo run --release --bin fly-profile -- --neurons 1000 --seconds 60
+cargo run --release --bin fly-profile -- --neurons 10000 --seconds 20 --phase-repeats 3
+cargo run --release --bin fly-profile -- --soak --neurons 1000 --seconds 3600 --seeds 2 --check-every 40000
+cargo run --release --bin fly-profile -- --soak --neurons 10000 --seconds 60 --seeds 1
+cargo run --release --bin fly-desktop -- --frames 180 --fps 60 --stats --stats-interval 0.5 --no-load --no-save --console
+cargo run --release --bin fly-desktop -- --neurons 10000 --frames 180 --fps 60 --stats --stats-interval 0.5 --no-load --no-save --console
 ```
 
 The benchmark:
@@ -59,6 +66,15 @@ The organism runs the nine-group circuit closed-loop: world sampling, receptor
 currents, network step, motor filtering, body integration, collision, feeding,
 survival, reward, and memory all occur inside or around the timed loop. The timed
 region is `organism.step`; terminal rendering is outside it.
+
+The phase-8 profiler (`fly-profile`) times the whole closed loop, repeats a
+phase-by-phase replica of the public step sequence, and reports the fastest pass.
+It also measures save/load size and timing. Its soak mode runs one organism per
+seed for a long simulated duration and fails on non-finite state, out-of-range
+physiology or memory, or collapsed/exploded mean weight. The desktop
+instrumentation (`fly-desktop --stats`) samples render FPS, simulation steps per
+second, real-time factor, render/frame milliseconds, process working set, and
+network heap.
 
 ## Results — default 10,000 neurons / 500,000 synapses
 
@@ -413,6 +429,133 @@ Desktop overhead:
 These are functional measurements, not a throughput regression: the engine
 numbers in the phase-1–6 tables still apply to the simulation itself.
 
+## Results — phase-8 full-application profile
+
+The profiler measures the closed loop, not just the network. Measurements below
+are from the target-class machine with a `--release` build. Wall time on this
+machine varies by more than 2× with background load, so the whole-step figures
+are the best observed and phase shares come from the fastest timed pass of the
+reported run.
+
+### Whole-organism throughput
+
+| Organism | Synapses | Time per step | Steps/s | Real time |
+| --- | --- | --- | --- | --- |
+| 1,000 neurons | 16,123 | 5.99 µs | 166,880 | 41.7× |
+| 10,000 neurons | 162,589 | 73.98–83.93 µs | 11,900–13,500 | 3.0–3.4× |
+
+The 1,000-neuron row is the fastest of five 60 s runs. The 10,000-neuron row
+combines the best whole-step times from the before/after session; a later run on
+a loaded machine measured 118.86 µs (8,413 steps/s), which shows the spread.
+
+### Where the time goes
+
+Shares from the timed replica of the public step sequence. Percentages are
+rounded and may not sum to 100.
+
+| Stage | 1,000 neurons | 10,000 neurons |
+| --- | --- | --- |
+| Network step | 77.3% | 94.6% |
+| Background drive | 6.6% | 3.2% |
+| World sampling | 6.5% | 0.7% |
+| Body integration | 1.5% | 0.3% |
+| Receptor injection | 1.4% | 0.5% |
+| Collision resolve | 1.3% | 0.2% |
+| Feeding | 1.1% | 0.1% |
+| Motor readout | 0.9% | 0.2% |
+| Memory recall | 0.8% | 0.1% |
+| Survival update | 0.8% | 0.1% |
+| Food regrowth | 0.7% | <0.1% |
+| Survival modulation | 0.7% | <0.1% |
+| Memory update | 0.6% | <0.1% |
+
+In the 1,000-neuron pass, the network step was 4.85 µs, background drive 0.41 µs,
+and world sampling 0.41 µs out of a 6.28 µs sum. The sum is an optimistic bound:
+it is the fastest pass and the replica omits a scalar rest reward. At 10,000
+neurons the network is the whole story; world sampling falls below 1% because
+its cost is nearly independent of neuron count.
+
+### Optimization before and after
+
+The baseline profile put the network at 82% (1k) and 97% (10k) of the timed
+replica, so the network loops were the target. The changes are slice/zip
+integration, slice current decay and delivery, and a conditional subtract instead
+of a per-synapse modulo. Measured by stashing the network edit and running both
+versions in the same session (minimum of three runs each):
+
+| Step | Before | After | Change |
+| --- | --- | --- | --- |
+| 1k network | 4.58 µs | 2.97 µs | −35% |
+| 1k whole organism | 8.25 µs | 6.46 µs | −22% |
+| 10k network | 38.84 µs | 27.24 µs | −30% |
+| 10k whole organism | 83.93 µs | 73.98 µs | −12% |
+
+A range-input API (`add_external_current_range`) replaced per-neuron tonic and
+receptor calls. It did not measurably change background drive (about 3.8 µs per
+step at 10k before and after), because that stage is dominated by its Poisson
+draws; it was kept as a simpler, validation-once path.
+
+### Persistence
+
+| Organism | Save size | Encode | Decode + rebuild | Atomic write | Load |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 neurons | 535,463 bytes | 1.6 ms | 4.0 ms | 6.2 ms | 14.7 ms |
+| 10,000 neurons | 5,360,461 bytes | 14.6 ms | 206 ms | 43 ms | 212 ms |
+
+Decode is slower than encode because it rebuilds the network and validates the
+topology; at 10k a load is a one-time startup cost of about 0.2 s.
+
+### Desktop loop instrumentation
+
+`fly-desktop --stats --stats-interval 0.5` on the target machine:
+
+| Measure | 1,000 neurons | 10,000 neurons |
+| --- | --- | --- |
+| Render FPS | 60.0–60.6 | 58.3–60.0 |
+| Simulation steps/s | 3,990–4,019 | 3,943–4,037 |
+| Real-time factor | 1.00× | 0.99–1.01× |
+| Render time | 0.27–0.38 ms | 0.25–0.36 ms |
+| Frame time (sim + render) | 0.90–1.12 ms | 5.23–6.38 ms |
+| Working set | 8.70–8.73 MiB | 14.51–14.56 MiB |
+| Network heap estimate | 0.67 MiB | 8.24 MiB |
+
+Example line:
+
+```text
+stats: 60.6 fps | 3990 sim steps/s | 1.00x real time | render 0.38 ms | frame 1.12 ms | rss 8.70 MiB | network heap 0.67 MiB | sim 0.5 s
+```
+
+The loop targets 60 FPS and advances 0.25 ms per simulation step, so 1.00× real
+time is 4,000 steps/s. Both organism sizes meet it with rendering far inside the
+16.7 ms frame budget.
+
+### Long-run soak
+
+| Neurons | Seeds | Simulated seconds each | Steps per run | Steps/s | Mean-weight drift | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1,000 | 3 | 60 | 240,000 | 143,716–162,780 | +5.3 to +5.5% | pass |
+| 10,000 | 1 | 60 | 240,000 | 11,235 | +5.4% | pass |
+| 1,000 | 2 | 3,600 | 14,400,000 | 134,831–146,727 | +13.6% and +13.9% | pass |
+
+Zero invariant failures across 28.8M simulated steps in the one-hour runs. The
+mean weight rises toward a bounded plateau rather than accelerating, and stays
+well inside the 0.1×–10× guard. In a separate simulated-hour run (14.4M steps),
+working set was sampled every 4 s: it started at 5.16 MiB, stayed at 5.15–5.21
+MiB for almost every sample, briefly touched 5.66 MiB around some snapshot
+checks, and ended at 5.21 MiB. There is no accumulating per-step growth.
+
+### Budget check
+
+- **Memory:** 8.7 MiB (1k) and 14.6 MiB (10k) working set with the overlay
+  running, against a 1 GB budget. The network heap estimate is 0.67 MiB and
+  8.24 MiB respectively; the save file is 0.5–5.4 MB.
+- **CPU:** at 1.00× real time the simulation needs 4,000 steps/s. That is about
+  2.4% of the measured 1k capacity and 30–48% of the measured 10k capacity
+  (single core, before background load). Rendering adds about 0.3 ms per 16.7 ms
+  frame, or 2%.
+- **Rendering:** 60 FPS at both sizes; at 10k the 5–6 ms frame time still leaves
+  roughly 10 ms of headroom.
+
 ## Target check
 
 The brief's initial goals include 10,000 neurons, 250k–500k synapses, 30–60
@@ -420,19 +563,19 @@ simulation updates per second, ~1 GB RAM, and lightweight rendering.
 
 | Target | Status |
 | --- | --- |
-| 10,000 neurons | Benchmarked |
+| 10,000 neurons | Benchmarked; the desktop overlay also runs at 10,000 neurons |
 | 250k–500k synapses | 500k benchmarked |
-| 30–60 updates/s | Exceeded at the neural-step level (16k steps/s); rendering and desktop overhead are not implemented yet |
-| ~1 GB RAM | ~13 MiB for the network at 10k/500k, ~8.2 MiB for the 10k organism, ~5.1 MiB save at 10k neurons |
-| Lightweight rendering | Implemented as a small software-rasterised layered overlay in phase 7 |
+| 30–60 updates/s | Exceeded: the desktop holds 60 FPS and 4,000 simulation steps/s (1.00× real time); engine capacity is ~167k steps/s at 1k and 8.4k–13.5k at 10k |
+| ~1 GB RAM | 8.7 MiB working set at 1k and 14.6 MiB at 10k with the overlay; 8.24 MiB network heap and a 5.4 MB save at 10k |
+| Lightweight rendering | 0.3 ms of a 16.7 ms frame at both organism sizes (software-rasterised layered overlay) |
 
-At `dt = 0.25 ms`, real-time simulation needs 4,000 steps/s. The network achieves
-about 16.2k steps/s with STDP, and the full 10k closed-loop organism reaches
-about 15k steps/s. Body, sensors, motor decoding, survival, reward, and memory are
-already inside those organism numbers. Phase 7 adds a separate overlay process and
-whole-state saves; those run outside the neural timing loop, and the desktop
-overhead is bounded to one layered-window update per rendered frame. Phase 8 will
-profile the whole application end to end.
+At `dt = 0.25 ms`, real-time simulation needs 4,000 steps/s. Before phase 8 the
+full 10k closed-loop organism reached about 12–15k steps/s; the optimized network
+loops raise that to about 13.5k in the best measured window, and the profiler now
+attributes 94.6% of the 10k step to the network, 3.2% to background drive, and
+under 1% each to world sampling and the remaining stages. Phase 7's overlay and
+whole-state saves run outside the neural timing loop, and the desktop
+instrumentation confirms 60 FPS and 1.00× real time at both sizes.
 
 ## Caveats
 
@@ -442,11 +585,19 @@ profile the whole application end to end.
   guaranteed to be a simple graph.
 - The benchmark times input generation together with the step. The 100-neuron
   demo also includes terminal raster bookkeeping outside the timer.
-- Wall time varies with background load, CPU frequency, and thermal state. The
-  numbers above are representative, not exact.
+- Wall time varies with background load, CPU frequency, and thermal state. On
+  this machine it varied by more than 2× between windows; the numbers above are
+  representative, not exact. The profiler repeats its timed phase pass and
+  reports the fastest one to reduce (not remove) this bias.
 - `f32` operations and `exp` calls can differ slightly across platforms.
 - Timing 5,000 steps (1.25 s simulated) is enough for phase 1 but not a
-  substitute for long-duration profiling.
+  substitute for long-duration profiling. Phase 8 instead runs 60 s and 3,600 s
+  simulated soaks at 1k, and 60 s at 10k.
+- The profiler's phase replica times the public step stages separately; it omits
+  the scalar rest reward and caches, so the sum of phases is an optimistic bound.
+  Whole-step throughput is the authoritative figure.
+- Soak checks prove invariant bounds and finite state, not that behaviour is
+  correct, interesting, or biologically plausible.
 - The organism world is a reduced 2D environment. Its path is a demonstration that
   the loop works, not evidence of navigation or insect cognition. Phase 6 adds
   lights, distributed food, obstacles, surfaces, and collision, but still no

@@ -3,18 +3,19 @@
 One autonomous, biologically inspired digital fruit fly that will live on the
 Windows desktop.
 
-> **Status: Phase 7 complete — Windows desktop integration.**
+> **Status: Phase 8 complete — profiled, optimized, and stabilized.**
 > The repository contains a working spiking neural network with a reusable
 > 100 / 1,000 / 10,000-neuron circuit (phases 1–2), a physical 2D body,
 > receptor encoders for vision, odour, and touch, a filtered motor readout, and
 > a deterministic closed sensorimotor loop (phase 3), plus hunger, energy,
 > feeding, rest, and metabolism (phase 4), reward-modulated STDP with a
 > remembered food location (phase 5), a bounded world with lights, distributed
-> regrowing food, obstacles, surfaces, occlusion, and collision (phase 6), and a
+> regrowing food, obstacles, surfaces, occlusion, and collision (phase 6), a
 > Windows desktop overlay with versioned, atomic, corruption-resistant saves
-> (phase 7).
-> There is **no egui developer dashboard yet**; it is deferred to phase 8 and
-> marked as TODO below.
+> (phase 7), and full-application profiling, measured hot-loop optimization,
+> runtime FPS/simulation statistics, and hour-long soak testing across seeds
+> (phase 8).
+> There is **no egui developer dashboard yet**; it remains marked as TODO below.
 
 This is a biologically *inspired* simulation, not a complete biological fly,
 not a claim of insect cognition, and not proof of consciousness. The neuron and
@@ -77,6 +78,12 @@ See [Scientific honesty](#scientific-honesty).
   available and falls back to a topmost, non-activating popup otherwise; global
   hotkeys pause/resume, hide/show, toggle click-through, save, and quit. Optional
   start with Windows writes an `HKCU\...\Run` entry.
+- **Full-application profiler** (`fly-profile`): measures whole-organism
+  throughput, replays every public step stage with timers, reports save/load size
+  and timing, and runs invariant-checked long soaks across seeds.
+- **Runtime statistics** (`fly-desktop --stats`): periodic render FPS, simulation
+  steps per second, real-time factor, render and frame milliseconds, process
+  working set, and network heap estimate, printed and appended to the log.
 - **Survival physiology** — hunger rises over time and with activity, energy
   drains with movement and recovers during rest, food is ingested on contact and
   processed through the gut, and rest has hysteresis. These states modulate
@@ -97,19 +104,19 @@ See [Scientific honesty](#scientific-honesty).
 - **Multi-seed stability sweep** (`brain-stability`) with explicit pass/fail
   criteria for silence, hyperactivity, inactivity, and weight collapse.
 - **10,000-neuron / 500,000-synapse benchmark** with timing and memory report.
-- **116 automated tests** covering LIF integration, firing/reset/refractory,
+- **117 automated tests** covering LIF integration, firing/reset/refractory,
   synaptic sign, delay timing, current decay, STDP order and bounds,
   reward-gated excitation, unscaled inhibition, reward-trace decay, CSR wiring,
-  RNG determinism, validation errors, circuit scaling, body integration, sensor
-  encoding, motor decoding, closed-loop steering, live path rendering, hunger
-  and energy dynamics, resting hysteresis, digestion, feeding, survival
-  modulation, memory encoding/decay/recall, sleep consolidation, reward-driven
-  strengthening of an odour → forward pathway, world validation, light and odour
-  attenuation, occlusion, odour leakage, touch, collision, food depletion and
-  regrowth, world snapshots, deterministic save/resume, preserved learned
-  weights and memory, checksum corruption, unknown versions, truncation, bad
-  magic, topology mismatch, and backup fallback.
-- **Zero external crate dependencies** in phases 1–7. Dependencies will be
+  RNG determinism, validation errors, range-current validation, circuit scaling,
+  body integration, sensor encoding, motor decoding, closed-loop steering, live
+  path rendering, hunger and energy dynamics, resting hysteresis, digestion,
+  feeding, survival modulation, memory encoding/decay/recall, sleep
+  consolidation, reward-driven strengthening of an odour → forward pathway,
+  world validation, light and odour attenuation, occlusion, odour leakage, touch,
+  collision, food depletion and regrowth, world snapshots, deterministic
+  save/resume, preserved learned weights and memory, checksum corruption, unknown
+  versions, truncation, bad magic, topology mismatch, and backup fallback.
+- **Zero external crate dependencies** in phases 1–8. Dependencies will be
   added only when a phase needs them.
 - **No `unsafe` code in the library** (`#![forbid(unsafe_code)]`). Win32 FFI
   exists only in the `fly-desktop` binary, which is compiled separately.
@@ -133,8 +140,10 @@ These are TODO, not hidden or faked:
 | Persisted world, memory, and survival state | Implemented in phase 7 (`src/save.rs`) |
 | Transparent desktop window, click-through, startup | Implemented in phase 7 (`fly-desktop`; WorkerW with topmost fallback) |
 | Persistence and versioned saves | Implemented in phase 7 (`DFLY` v1, checksummed, atomic, backup fallback) |
-| egui developer dashboard | TODO — phase 8; the phase-3 live terminal dashboard is the current inspector |
-| Rayon parallelism, GPU rendering, optimizations | TODO — phase 8 |
+| egui developer dashboard | TODO — deferred; the phase-3 live terminal dashboard and `fly-desktop --stats` are the current inspectors |
+| Rayon parallelism, GPU rendering | TODO — not needed yet; phase 8 measured ample single-thread headroom |
+| Full-application profiling and hot-loop optimization | Implemented in phase 8 (`fly-profile`; slice/zip network loops, conditional delay slot) |
+| Rendering FPS and simulation-frequency instrumentation | Implemented in phase 8 (`fly-desktop --stats`) |
 | Fly sprite assets and animation | Implemented in phase 7 as a procedural rasteriser; no image assets |
 
 The neural engine, body, receptors, and survival layer have **no rendering or
@@ -277,6 +286,9 @@ Useful options:
 - `--install-startup` / `--remove-startup` add or remove the `HKCU\...\Run`
   entry that starts the fly with Windows.
 - `--console` keeps the console visible.
+- `--stats` prints and logs one line per interval with render FPS, simulation
+  steps/s, real-time factor, render and frame milliseconds, process working set,
+  and network heap; `--stats-interval S` sets the interval (default 10 s).
 
 The save format is `magic "DFLY" | version u16 | payload length u64 | FNV-1a
 checksum u32 | payload`. Writes go to a sibling `.tmp`, the previous file is
@@ -284,6 +296,27 @@ kept as `.bak`, and loading falls back to `.bak` when the main file is missing o
 corrupt. Unknown versions are rejected rather than guessed at. Save sizes are
 roughly 53 KiB at 100 neurons, 523 KiB at 1,000 neurons, and 5.1 MiB at 10,000
 neurons.
+
+### Profiling and soak testing
+
+```text
+cargo run --release --bin fly-profile -- --neurons 1000 --seconds 60
+cargo run --release --bin fly-profile -- --neurons 10000 --seconds 20 --phase-repeats 3
+cargo run --release --bin fly-profile -- --soak --neurons 1000 --seconds 3600 --seeds 2 --check-every 40000
+cargo run --release --bin fly-profile -- --soak --neurons 10000 --seconds 60 --seeds 1
+cargo run --release --bin fly-desktop -- --stats --stats-interval 10 --console
+```
+
+`fly-profile` builds a seed-42 organism, times whole `Organism::step` calls, then
+replays the public step stages with timers and reports save/load size and timing.
+The phase replica is run several times and the fastest pass is reported, because
+background CPU load makes a single pass unreliable; whole-step throughput is the
+authoritative number. `--soak` runs one organism per seed and fails on non-finite
+state, out-of-range hunger/energy/gut/memory/food, a bad reward trace, or a mean
+weight outside 0.1×–10× of its initial value. `fly-desktop --stats` is the live
+view: 60 FPS, about 4,000 simulation steps/s (1.00× real time), render and frame
+milliseconds, working set, and network heap at 1k and 10k. See
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured results.
 
 ### Odour-conditioning demo
 
@@ -429,6 +462,7 @@ src/
     stability.rs          multi-seed stability sweep
     organism.rs           closed-loop world, survival, learning, memory demo
     conditioning.rs       rewarded vs control odour-conditioning demo
+    profile.rs            full-application profiler and long-run soak
     desktop/
       main.rs             fly-desktop CLI, windowed/headless loops, startup
       app.rs              session load/save/autosave/advance
@@ -459,17 +493,22 @@ release build, single thread):
 | 1,000-neuron organism, reward + memory (phase 5) | ~137k–148k steps/s, ~34–37× real time, 0.67 MiB |
 | 1,000-neuron organism, world + food + collision (phase 6) | ~78k–186k steps/s, ~20–47× real time, 0.67 MiB |
 | 10,000-neuron organism, 158.4k synapses | ~12k steps/s, ~3.0× real time, 8.24 MiB |
+| 1,000-neuron organism, phase 8 optimized | **5.99 µs/step, ~167k steps/s, ~42× real time, 0.67 MiB** |
+| 10,000-neuron organism, phase 8 optimized | **~74–84 µs/step, ~12k–13.5k steps/s, ~3.0–3.4× real time, 8.24 MiB** |
+| Desktop overlay + simulation, 1k / 10k | 60 FPS, 1.00× real time, 0.9 / 5.3–6.4 ms frames, 8.7 / 14.6 MiB working set |
 
 The organism rows include sensor sampling, survival updates, the closed-loop
 body update, and STDP. The phase-5 rows also include reward-trace decay, memory
 recall injection, and memory maintenance. The phase-6 rows add world sampling
 (light occlusion, odour summation, touch proximity), collision resolution, food
-depletion/regrowth, and multi-source feeding. These scalar and small-vector
-operations are not profiled separately; phase 8 will do that. The 10,000-neuron
-circuit row is a sparsely wired circuit with the same expected in-degree as the
-100-neuron reference, not the 500k-synapse stress benchmark. Both are useful: one
-answers “does the circuit scale?”, the other answers “how fast is the engine at
-the upper synapse target?”. Details and caveats:
+depletion/regrowth, and multi-source feeding. Phase 8 profiles these stages
+separately: at 1,000 neurons the network is 77% of the step, background drive
+6.6%, world sampling 6.5%, and every other stage 1.5% or less; at 10,000 neurons
+the network is 94.6%, background drive 3.2%, and world sampling 0.7%. The
+10,000-neuron circuit row is a sparsely wired circuit with the same expected
+in-degree as the 100-neuron reference, not the 500k-synapse stress benchmark.
+Both are useful: one answers “does the circuit scale?”, the other answers “how
+fast is the engine at the upper synapse target?”. Details and caveats:
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 Phase 7 adds persistence and a desktop overlay, not new neural throughput. Save
@@ -478,6 +517,14 @@ sizes are about 53 KiB (100 neurons), 523 KiB (1,000 neurons), and 5.1 MiB
 updated once per rendered frame (60 FPS by default); the simulation is decoupled
 from rendering by a capped per-frame catch-up, so a slow frame cannot make the
 brain stall or run unbounded.
+
+Phase 8 measures the full loop and optimizes the measured hot path. The network
+step was 82% of the timed loop at 1,000 neurons and 97% at 10,000 before the
+changes. Slice/zip integration, slice current decay and delivery, and a
+conditional delay slot cut the network step by 35% at 1k and 30% at 10k in a
+same-session before/after comparison. The desktop loop holds 60 FPS and 1.00×
+real time at both sizes, with 0.3 ms rendering. Long soaks over two simulated
+hours pass every invariant check, and working set stays flat over 14.4M steps.
 
 These are engineering measurements, not biological claims. The 1 GB RAM budget
 is far from exhausted. GPU acceleration is not used or needed yet.
@@ -538,9 +585,11 @@ is far from exhausted. GPU acceleration is not used or needed yet.
 - Group proportions and connection probabilities are scaled with network size
   so the expected in-degree stays comparable. This is an engineering choice for
   comparable dynamics, not a biological claim.
-- No homeostatic scaling is implemented. Measured mean-weight drift stays low
-  over the tested runs (about +5.5% after 300 simulated seconds), but hours-long
-  drift has not been ruled out. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+- No homeostatic scaling is implemented. Measured mean-weight drift was about
+  +5.3–5.5% after 60 simulated seconds and +13.6–13.9% after one simulated hour
+  in the phase-8 soaks. It approaches a bounded plateau and stays inside the
+  0.1×–10× guard, but that is a measured bound, not proof that drift can never
+  accumulate. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - The 10,000-neuron circuit is the phase-2 engineering target, not a claim of
   biological equivalence to a real fly brain.
 
@@ -561,10 +610,13 @@ is far from exhausted. GPU acceleration is not used or needed yet.
 - [x] **Phase 7 — Desktop:** transparent borderless Windows overlay,
   click-through, pause/hide, startup entry, versioned atomic saves, procedural
   rendering, platform code isolated from the neural engine.
-- [ ] **Phase 8 — Optimization:** profiling, long-run stability, memory and
-  rendering optimisation, optional egui dashboard.
+- [x] **Phase 8 — Optimization:** full-application profiler, measured network
+  hot-loop optimization, long-run invariant soaks, memory/CPU budget checks,
+  and `--stats` render/simulation instrumentation.
+- [ ] **Later / optional:** egui developer dashboard, Rayon or GPU acceleration
+  if a future workload needs them.
 
-Phases 2–7 are complete. Their acceptance evidence, tuning assumptions, and open
+Phases 2–8 are complete. Their acceptance evidence, tuning assumptions, and open
 limitations are recorded in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Documentation

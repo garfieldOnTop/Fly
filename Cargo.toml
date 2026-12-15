@@ -32,6 +32,10 @@ path = "src/bin/organism.rs"
 name = "fly-conditioning"
 path = "src/bin/conditioning.rs"
 
+[[bin]]
+name = "fly-profile"
+path = "src/bin/profile.rs"
+
 # Phase 7 Windows overlay. The only target allowed to contain `unsafe` Win32
 # bindings; the library crate stays `#![forbid(unsafe_code)]`.
 [[bin]]
