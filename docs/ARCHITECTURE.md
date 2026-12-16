@@ -1483,6 +1483,18 @@ antennae, and an optional pause badge into premultiplied BGRA, then
 `UpdateLayeredWindow` composites it. There are no image assets. The wing spread
 and alpha follow speed and a time-driven flap phase; energy desaturates the body.
 
+**Food markers.** The overlay also draws one marker per food source so the food
+is not invisible. A source within 220 world units of the fly is drawn at its
+relative offset as a small green tuft; a farther source is pinned to a circular
+rim about five pixels inside the overlay edge as a dot pointing toward it. The
+local view radius maps to that rim, and screen y is flipped. Marker strength
+fades with distance (floor 0.28), and canopy or dot alpha also falls as the
+source is depleted. Markers are drawn before the fly so the fly passes in
+front. They are presentation only: `food_markers` reads world state, never
+writes it, and the fly still has to sense and reach food through its own odour
+and touch receptors. There is still no full-screen world view; the window
+follows the fly and shows only the local neighborhood and rim directions.
+
 **Loop decoupling.** The window loop pumps messages, advances the simulation by
 the elapsed wall time with a per-frame step cap, renders, and sleeps to hold the
 target FPS. Rendering is therefore slack: a slow frame drops wall-clock progress

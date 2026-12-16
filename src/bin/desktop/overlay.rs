@@ -10,8 +10,15 @@ use std::ptr;
 
 use desktop_fly::Organism;
 
-use crate::render::{draw_fly, FlyRender};
+use crate::render::{draw_scene, FlyRender, FoodMarker};
 use crate::win32::*;
+
+/// World units from the fly to the overlay edge for food markers. Sources
+/// inside this radius are drawn at their relative position; farther ones are
+/// pinned to the rim as direction dots.
+const FOOD_VIEW_RADIUS: f64 = 220.0;
+/// Distance in world units at which a food marker fades to its floor.
+const FOOD_FADE_RANGE: f64 = 900.0;
 
 pub const HOTKEY_PAUSE: i32 = 1;
 pub const HOTKEY_HIDE: i32 = 2;
@@ -221,16 +228,20 @@ impl Overlay {
             } else {
                 0.2 + 0.8 * speed_ratio * phase
             };
-            draw_fly(
+            let width = self.width as usize;
+            let height = self.height as usize;
+            let food = food_markers(organism, width, height);
+            draw_scene(
                 pixels,
-                self.width as usize,
-                self.height as usize,
+                width,
+                height,
                 &FlyRender {
                     angle: -organism.body.heading,
                     flap,
                     energy: organism.survival.energy,
                     paused,
                 },
+                &food,
             );
 
             let (x, y) = screen_position(organism, self.width, self.height);
@@ -389,6 +400,74 @@ unsafe fn find_workerw() -> HWND {
     worker
 }
 
+/// Project a food position relative to the fly into overlay pixels.
+///
+/// Returns `(x, y, edge)`. A source within [`FOOD_VIEW_RADIUS`] world units is
+/// placed at its relative offset (`FOOD_VIEW_RADIUS` maps to the usable half
+/// size); a farther source is pinned to that rim in its direction. The y axis
+/// is flipped because screen y points down.
+fn project_food(
+    body_x: f64,
+    body_y: f64,
+    food_x: f64,
+    food_y: f64,
+    width: usize,
+    height: usize,
+) -> (f32, f32, bool) {
+    let cx = width as f64 * 0.5;
+    let cy = height as f64 * 0.5;
+    let rim = (width.min(height) as f64 * 0.5 - 5.0).max(1.0);
+    let dx = food_x - body_x;
+    let dy = food_y - body_y;
+    let distance = (dx * dx + dy * dy).sqrt();
+    if distance <= FOOD_VIEW_RADIUS {
+        let scale = rim / FOOD_VIEW_RADIUS;
+        ((cx + dx * scale) as f32, (cy - dy * scale) as f32, false)
+    } else {
+        let inv = rim / distance;
+        ((cx + dx * inv) as f32, (cy - dy * inv) as f32, true)
+    }
+}
+
+/// Build one marker per food source, far or near, with fill and distance
+/// driven visibility. Presentation only: nothing here feeds the simulation.
+fn food_markers(organism: &Organism, width: usize, height: usize) -> Vec<FoodMarker> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    organism
+        .world
+        .food()
+        .iter()
+        .map(|source| {
+            let (x, y, edge) = project_food(
+                organism.body.x,
+                organism.body.y,
+                source.position[0],
+                source.position[1],
+                width,
+                height,
+            );
+            let fill = if source.max_amount > 0.0 {
+                (source.amount / source.max_amount).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dx = source.position[0] - organism.body.x;
+            let dy = source.position[1] - organism.body.y;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let strength = (1.0 - 0.6 * (distance / FOOD_FADE_RANGE)).clamp(0.28, 1.0);
+            FoodMarker {
+                x,
+                y,
+                fill,
+                strength: strength as f32,
+                edge,
+            }
+        })
+        .collect()
+}
+
 fn screen_position(organism: &Organism, width: i32, height: i32) -> (i32, i32) {
     let work = work_area();
     let bounds = organism.world.config().bounds;
@@ -426,4 +505,60 @@ fn work_area() -> Rect {
         };
     }
     rect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn food_at_the_fly_is_centred() {
+        let (x, y, edge) = project_food(10.0, 20.0, 10.0, 20.0, 96, 96);
+        assert!((x - 48.0).abs() < 1e-6);
+        assert!((y - 48.0).abs() < 1e-6);
+        assert!(!edge);
+    }
+
+    #[test]
+    fn food_is_projected_with_screen_y_flipped() {
+        let (right_x, right_y, right_edge) = project_food(0.0, 0.0, 100.0, 0.0, 96, 96);
+        assert!(right_x > 48.0);
+        assert!((right_y - 48.0).abs() < 1e-6);
+        assert!(!right_edge);
+
+        let (_, up_y, up_edge) = project_food(0.0, 0.0, 0.0, 100.0, 96, 96);
+        assert!(up_y < 48.0);
+        assert!(!up_edge);
+    }
+
+    #[test]
+    fn far_food_is_pinned_to_the_rim_in_its_direction() {
+        let (x, y, edge) = project_food(0.0, 0.0, 100_000.0, 0.0, 96, 96);
+        assert!(edge);
+        assert!((x - 91.0).abs() < 0.5);
+        assert!((y - 48.0).abs() < 1e-6);
+
+        let (x, y, edge) = project_food(0.0, 0.0, 0.0, 100_000.0, 96, 96);
+        assert!(edge);
+        assert!((x - 48.0).abs() < 1e-6);
+        assert!((y - 5.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn food_at_the_view_radius_sits_on_the_rim() {
+        let (x, y, edge) = project_food(0.0, 0.0, FOOD_VIEW_RADIUS, 0.0, 96, 96);
+        assert!(!edge);
+        assert!((x - 91.0).abs() < 1e-3);
+        assert!((y - 48.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn default_world_yields_one_marker_per_food_source() {
+        let config = desktop_fly::OrganismConfig::new(100);
+        let organism = desktop_fly::build_organism(&config).expect("default organism builds");
+        let markers = food_markers(&organism, 96, 96);
+        assert_eq!(markers.len(), organism.world.food().len());
+        assert_eq!(markers.len(), 3);
+        assert!(markers.iter().all(|m| m.fill > 0.0 && m.fill <= 1.0));
+    }
 }

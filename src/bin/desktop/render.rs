@@ -16,13 +16,130 @@ pub struct FlyRender {
     pub paused: bool,
 }
 
-/// Draw the fly centred in a `width * height` premultiplied BGRA buffer.
-pub fn draw_fly(pixels: &mut [u32], width: usize, height: usize, fly: &FlyRender) {
+/// A food source projected into overlay pixels.
+///
+/// Markers are presentation only: the simulation never reads them, and the fly
+/// still has to sense and reach the food through its own odour and touch
+/// receptors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoodMarker {
+    /// Screen-space centre in pixels.
+    pub x: f32,
+    /// Screen-space centre in pixels.
+    pub y: f32,
+    /// Fraction of capacity remaining, in `[0, 1]`.
+    pub fill: f32,
+    /// Visibility multiplier from distance, in `[0, 1]`.
+    pub strength: f32,
+    /// True when the source is outside the local view and pinned to the edge.
+    pub edge: bool,
+}
+
+/// Draw food markers and then the fly in a premultiplied BGRA buffer.
+///
+/// Markers are drawn first so the fly passes in front of them. The buffer is
+/// cleared before drawing.
+pub fn draw_scene(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    fly: &FlyRender,
+    food: &[FoodMarker],
+) {
     if width == 0 || height == 0 || pixels.len() < width * height {
         return;
     }
     pixels[..width * height].fill(0);
+    for marker in food {
+        draw_food_marker(pixels, width, height, marker);
+    }
+    draw_fly_body(pixels, width, height, fly);
+}
 
+/// Draw only the fly, used by tests as a reference for the food-free scene.
+#[cfg(test)]
+pub fn draw_fly(pixels: &mut [u32], width: usize, height: usize, fly: &FlyRender) {
+    draw_scene(pixels, width, height, fly, &[]);
+}
+
+fn draw_food_marker(pixels: &mut [u32], width: usize, height: usize, marker: &FoodMarker) {
+    let fill = marker.fill.clamp(0.0, 1.0);
+    let strength = marker.strength.clamp(0.0, 1.0);
+    if strength <= 0.0 {
+        return;
+    }
+    if marker.edge {
+        // A compact dot on the rim pointing toward a distant patch: dim halo
+        // plus a brighter core that fades as the patch is depleted.
+        ellipse(
+            pixels,
+            width,
+            height,
+            marker.x,
+            marker.y,
+            3.4,
+            3.4,
+            0.0,
+            (0.08, 0.22, 0.10),
+            0.55 * strength,
+        );
+        ellipse(
+            pixels,
+            width,
+            height,
+            marker.x,
+            marker.y,
+            2.0,
+            2.0,
+            0.0,
+            (0.34, 0.78, 0.34),
+            (0.40 + 0.40 * fill) * strength,
+        );
+        return;
+    }
+
+    // A small tuft: brown stem with a green canopy and a highlight. At a
+    // 96-pixel overlay this reads as a tiny tree at the food position.
+    let dim = (0.50 + 0.50 * fill) * strength;
+    ellipse(
+        pixels,
+        width,
+        height,
+        marker.x,
+        marker.y + 2.3,
+        0.9,
+        2.2,
+        0.0,
+        (0.33, 0.21, 0.09),
+        0.80 * strength,
+    );
+    ellipse(
+        pixels,
+        width,
+        height,
+        marker.x,
+        marker.y - 0.4,
+        3.8,
+        3.2,
+        0.0,
+        (0.18, 0.58, 0.23),
+        dim,
+    );
+    ellipse(
+        pixels,
+        width,
+        height,
+        marker.x - 0.9,
+        marker.y - 1.4,
+        1.7,
+        1.3,
+        0.0,
+        (0.58, 0.88, 0.48),
+        0.38 * fill * strength,
+    );
+}
+
+fn draw_fly_body(pixels: &mut [u32], width: usize, height: usize, fly: &FlyRender) {
     let cx = width as f32 * 0.5;
     let cy = height as f32 * 0.5;
     let angle = fly.angle;
@@ -301,4 +418,119 @@ fn blend(pixels: &mut [u32], width: usize, x: i32, y: i32, color: (f32, f32, f32
     let g = (out_g * 255.0).round().min(255.0) as u32;
     let b = (out_b * 255.0).round().min(255.0) as u32;
     pixels[index] = (a << 24) | (r << 16) | (g << 8) | b;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fly() -> FlyRender {
+        FlyRender {
+            angle: 0.3,
+            flap: 0.5,
+            energy: 0.8,
+            paused: false,
+        }
+    }
+
+    fn alpha_at(pixels: &[u32], width: usize, x: usize, y: usize) -> u32 {
+        (pixels[y * width + x] >> 24) & 0xff
+    }
+
+    fn max_alpha_near(
+        pixels: &[u32],
+        width: usize,
+        height: usize,
+        cx: i32,
+        cy: i32,
+        radius: i32,
+    ) -> u32 {
+        let mut best = 0;
+        for y in (cy - radius)..=(cy + radius) {
+            for x in (cx - radius)..=(cx + radius) {
+                if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height {
+                    best = best.max(alpha_at(pixels, width, x as usize, y as usize));
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn scene_without_food_matches_fly_only() {
+        let mut with_scene = vec![0u32; 96 * 96];
+        let mut with_fly = vec![0u32; 96 * 96];
+        draw_scene(&mut with_scene, 96, 96, &fly(), &[]);
+        draw_fly(&mut with_fly, 96, 96, &fly());
+        assert_eq!(with_scene, with_fly);
+        assert!(with_scene.iter().any(|pixel| *pixel != 0));
+    }
+
+    #[test]
+    fn in_view_food_marker_draws_a_green_tuft() {
+        let mut pixels = vec![0u32; 96 * 96];
+        draw_scene(
+            &mut pixels,
+            96,
+            96,
+            &fly(),
+            &[FoodMarker {
+                x: 20.0,
+                y: 70.0,
+                fill: 1.0,
+                strength: 1.0,
+                edge: false,
+            }],
+        );
+        assert!(max_alpha_near(&pixels, 96, 96, 20, 70, 5) > 200);
+        // Green must dominate the red and blue channels of the canopy.
+        let index = 70 * 96 + 20;
+        let pixel = pixels[index];
+        let r = (pixel >> 16) & 0xff;
+        let g = (pixel >> 8) & 0xff;
+        let b = pixel & 0xff;
+        assert!(g > r && g > b);
+    }
+
+    #[test]
+    fn depleted_food_is_dimmer_than_full_food() {
+        let draw = |fill: f32| {
+            let mut pixels = vec![0u32; 96 * 96];
+            draw_scene(
+                &mut pixels,
+                96,
+                96,
+                &fly(),
+                &[FoodMarker {
+                    x: 20.0,
+                    y: 70.0,
+                    fill,
+                    strength: 1.0,
+                    edge: false,
+                }],
+            );
+            max_alpha_near(&pixels, 96, 96, 20, 70, 5)
+        };
+        assert!(draw(0.0) < draw(1.0));
+    }
+
+    #[test]
+    fn edge_marker_stays_inside_the_buffer() {
+        let mut pixels = vec![0u32; 96 * 96];
+        draw_scene(
+            &mut pixels,
+            96,
+            96,
+            &fly(),
+            &[FoodMarker {
+                x: 2.0,
+                y: 2.0,
+                fill: 0.5,
+                strength: 0.5,
+                edge: true,
+            }],
+        );
+        assert!(max_alpha_near(&pixels, 96, 96, 2, 2, 5) > 0);
+        assert!(alpha_at(&pixels, 96, 0, 0) > 0);
+    }
 }

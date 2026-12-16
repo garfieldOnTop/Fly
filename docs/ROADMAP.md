@@ -423,6 +423,28 @@ Known phase-8 limitations:
 - Soak tests check invariants and weight bounds, not behavioural correctness or
   biological plausibility.
 
+## Post-phase-8 refinement — food markers in the desktop overlay (complete)
+
+- [x] Draw one marker per food source in the overlay: a small green tuft at its
+      relative position when the source is within 220 world units of the fly, or
+      a dot pinned to a rim about 5 px inside the edge pointing toward it when
+      farther away. Screen y is flipped and the local view radius maps to the
+      rim.
+- [x] Marker brightness follows remaining food and distance; depleted sources
+      stay visible but dim. Markers are drawn behind the fly.
+- [x] Keep markers presentation-only: the overlay reads world state and never
+      writes it, and the fly still finds food only through its own odour and
+      touch senses.
+- [x] Add projection and raster tests (9 in the desktop binary; 126 tests
+      total). Rendering remains about 0.3 ms per frame and the desktop loop
+      still holds ~60 FPS with 1.00× real time at 1,000 neurons.
+
+Limitations: the overlay still follows the fly and shows only a local view plus
+rim directions, not a full-screen world map. At 100 world units from the fly a
+marker is about 20 px from the overlay centre, so a patch is hidden behind the
+fly when the fly is almost on top of it. There is no option to turn markers off
+yet.
+
 ## Non-negotiable rules
 
 - Every milestone compiles and is tested.

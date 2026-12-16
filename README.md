@@ -74,7 +74,8 @@ See [Scientific honesty](#scientific-honesty).
   deterministic simulation.
 - **Windows desktop overlay** (`fly-desktop`): a small transparent, borderless,
   per-pixel-alpha layered window that follows the fly, drawn with a procedural
-  anti-aliased rasteriser. It parents itself to the desktop `WorkerW` window when
+  anti-aliased rasteriser, with food-source markers so you can see where food is
+  relative to the fly. It parents itself to the desktop `WorkerW` window when
   available and falls back to a topmost, non-activating popup otherwise; global
   hotkeys pause/resume, hide/show, toggle click-through, save, and quit. Optional
   start with Windows writes an `HKCU\...\Run` entry.
@@ -104,7 +105,7 @@ See [Scientific honesty](#scientific-honesty).
 - **Multi-seed stability sweep** (`brain-stability`) with explicit pass/fail
   criteria for silence, hyperactivity, inactivity, and weight collapse.
 - **10,000-neuron / 500,000-synapse benchmark** with timing and memory report.
-- **117 automated tests** covering LIF integration, firing/reset/refractory,
+- **126 automated tests** covering LIF integration, firing/reset/refractory,
   synaptic sign, delay timing, current decay, STDP order and bounds,
   reward-gated excitation, unscaled inhibition, reward-trace decay, CSR wiring,
   RNG determinism, validation errors, range-current validation, circuit scaling,
@@ -113,9 +114,10 @@ See [Scientific honesty](#scientific-honesty).
   feeding, survival modulation, memory encoding/decay/recall, sleep
   consolidation, reward-driven strengthening of an odour → forward pathway,
   world validation, light and odour attenuation, occlusion, odour leakage, touch,
-  collision, food depletion and regrowth, world snapshots, deterministic
-  save/resume, preserved learned weights and memory, checksum corruption, unknown
-  versions, truncation, bad magic, topology mismatch, and backup fallback.
+  collision, food depletion and regrowth, world snapshots, overlay food-marker
+  projection and rasterisation, deterministic save/resume, preserved learned
+  weights and memory, checksum corruption, unknown versions, truncation, bad
+  magic, topology mismatch, and backup fallback.
 - **Zero external crate dependencies** in phases 1–8. Dependencies will be
   added only when a phase needs them.
 - **No `unsafe` code in the library** (`#![forbid(unsafe_code)]`). Win32 FFI
@@ -260,6 +262,15 @@ follows the simulated body across the primary work area. It is borderless,
 per-pixel alpha, and click-through by default. It tries to parent itself to the
 desktop `WorkerW` window; if that is unavailable it becomes a topmost,
 non-activating popup instead. It autosaves every 60 s and on quit.
+
+**Food markers.** The overlay draws one marker per food source. A patch within
+220 world units of the fly appears at its relative position as a small green
+tuft (brown stem, green canopy, highlight); a farther patch is pinned to a rim
+about 5 px inside the edge as a dot pointing toward it. Brighter means more food
+remains, and markers dim with distance. The window still follows the fly and
+shows only the local neighborhood plus rim directions, not the whole world. The
+markers are presentation only — the simulation never reads them, and the fly
+still finds food only through its own odour and touch senses and eats on contact.
 
 Global hotkeys:
 
@@ -466,8 +477,8 @@ src/
     desktop/
       main.rs             fly-desktop CLI, windowed/headless loops, startup
       app.rs              session load/save/autosave/advance
-      overlay.rs          layered window, WorkerW, hotkeys, positioning
-      render.rs           procedural anti-aliased fly rasteriser
+      overlay.rs          layered window, WorkerW, hotkeys, positioning, food projection
+      render.rs           procedural anti-aliased fly and food-marker rasteriser
       win32.rs            hand-written Win32 FFI (binary only)
 tests/
   neural_network.rs       public-API behavioural specification
